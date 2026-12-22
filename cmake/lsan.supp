@@ -1,0 +1,2 @@
+# LeakSanitizer suppressions for the test suite: allocations owned by system
+# libraries for the lifetime of the process, not by this program.

@@ -1,0 +1,6 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+  <qresource prefix="/">
+    <file alias="appicon.ico">windows/allods-addon-manager.ico</file>
+  </qresource>
+</RCC>

@@ -1,0 +1,6 @@
+/* Windows resources for the executable: application icon + manifest.
+ * Compiled by windres (CMAKE_RC_COMPILER) when targeting Windows. The lowest-id
+ * icon group is what Explorer/taskbar show; id 1 RT_MANIFEST (24) is the app
+ * manifest. */
+1 ICON "allods-addon-manager.ico"
+1 24 "app.manifest"

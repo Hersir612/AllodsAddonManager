@@ -1,0 +1,15 @@
+/build/
+/build-*/
+*.user
+*.autosave
+compile_commands.json
+.cache/
+.DS_Store
+/dist/
+# Update-signing private keys / packages must never be committed.
+*.pem
+*.aamupd
+analysis-reports/
+gl-code-quality.json
+__pycache__/
+core.*

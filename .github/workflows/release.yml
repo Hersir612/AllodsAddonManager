@@ -1,0 +1,78 @@
+name: Allods Addon Manager
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aam-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify the source snapshot
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/leaks.tgz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/leaks.tgz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/leaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir . --max-decode-depth 2 --ignore-gitleaks-allow --redact --no-banner
+      - name: Fetch and verify the approved release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${GITHUB_REF_NAME#v}"
+          mkdir dist
+          cd dist
+          for suffix in setup.exe windows-x64.aamupd; do
+            file="allods-addon-manager-$version-$suffix"
+            curl -fsSL --proto '=https' --retry 4 --max-time 300 "https://gitlab.timurlyashev.su/api/v4/projects/31/packages/generic/allods-addon-manager/$version/$file" -o "$file"
+          done
+          sha256sum --strict -c ../release/SHA256SUMS
+          diff -u <(cut -c67- ../release/SHA256SUMS | sort) <(printf '%s\n' allods-addon-manager-* | sort)
+          # AAM1 | 64-byte Ed25519 signature | signed payload
+          update="allods-addon-manager-$version-windows-x64.aamupd"
+          test "$(head -c 4 "$update")" = AAM1
+          dd if="$update" of="$RUNNER_TEMP/update.sig" bs=1 skip=4 count=64 status=none
+          tail -c +69 "$update" > "$RUNNER_TEMP/update.data"
+          openssl pkeyutl -verify -pubin -inkey ../.github/update-ed25519.pub -rawin \
+            -sigfile "$RUNNER_TEMP/update.sig" -in "$RUNNER_TEMP/update.data"
+          cp ../release/{notes.md,SHA256SUMS} .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: approved
+          path: dist/
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+  publish:
+    needs: checks
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: approved
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum --strict -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Allods Addon Manager $GITHUB_REF_NAME" --notes-file notes.md allods-addon-manager-*

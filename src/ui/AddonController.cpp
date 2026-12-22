@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "ui/AddonController.h"
+#include "ui/SettingsKeys.h"
+#include "core/Defaults.h"
+
+#include "core/AppPaths.h"
+
+#include "core/ISourceProvider.h"
+#include "core/InstalledScanner.h"
+#include "core/PathDetector.h"
+#include "providers/GitHubProvider.h"
+#include "providers/GitLabProvider.h"
+#include "ui/BackupCoordinator.h"
+#include "ui/CatalogService.h"
+#include "ui/InstallCoordinator.h"
+#include "ui/InstalledRows.h"
+
+#include <QApplication>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QSet>
+#include <QStandardPaths>
+
+#include <QtConcurrent/QtConcurrentRun>
+
+#include <QCoro/QCoroFuture>
+
+#include <algorithm>
+#include <optional>
+#include <vector>
+
+namespace aam {
+
+bool AddonController::hasActiveOperations() const noexcept
+{
+    return m_busy.isBusy() || m_updater->isBusy();
+}
+
+void AddonController::stopForShutdown()
+{
+    m_stop.request_stop();
+    m_catalog->cancel();
+    m_updater->stopForShutdown();
+}
+
+void AddonController::cancel()
+{
+    m_stop.request_stop();
+    m_stop = std::stop_source(); // fresh source so the next operation isn't pre-cancelled
+    m_catalog->cancel();         // a catalog search shows as busy too
+    emit status(tr("Cancelling…"));
+}
+
+AddonController::AddonController(QObject *parent)
+    : QObject(parent)
+{
+    if (const auto opened = m_db.open(AppPaths::databaseFile()); !opened)
+        m_startupProblem = opened.error().message;
+    else if (const auto authors = CatalogSettings::loadAuthors(m_db); !authors)
+        m_startupProblem = authors.error().message;
+
+    m_addonsRoot = m_db.setting(SettingsKeys::kAddonsRoot);
+    m_cp1251 = m_db.setting(SettingsKeys::kCp1251) == QLatin1String("1");
+    if (m_addonsRoot.isEmpty()) {
+        const auto candidates = PathDetector::detectCandidates();
+        if (candidates.size() == 1)
+            m_addonsRoot = candidates.first();
+    }
+
+    // Self-update: the manager's own GitLab repo is its update feed. Resolve the
+    // provider here (the composition root) and inject it, so core/update needs no
+    // dependency on the providers registry.
+    const QString updateRepo = Defaults::kSelfUpdateRepo;
+    m_updater = std::make_unique<UpdateChecker>(m_http, m_registry.gitlab(), updateRepo,
+                                                QApplication::applicationVersion());
+
+    catalogSettings().apply(m_registry);
+
+    // Backup / restore / cloud is its own coordinator; the controller stays a
+    // facade over it. It shares this object's services and busy tracker, reads the
+    // current Addons folder lazily, and asks for a rescan after a restore.
+    m_backup = std::make_unique<BackupCoordinator>(m_http, m_tokens, m_db, &m_installed, &m_busy,
+                                                   [this] { return m_addonsRoot; });
+    connect(m_backup.get(), &BackupCoordinator::status, this, &AddonController::status);
+    connect(m_backup.get(), &BackupCoordinator::progressStatus, this, &AddonController::progressStatus);
+    connect(m_backup.get(), &BackupCoordinator::recoveryRequired, this, &AddonController::recoveryRequired);
+    connect(m_backup.get(), &BackupCoordinator::remoteBackupsListed, this,
+            &AddonController::remoteBackupsListed);
+    connect(m_backup.get(), &BackupCoordinator::needsRescan, this, &AddonController::rescan);
+
+    connect(m_backup.get(), &BackupCoordinator::previewReady, this, &AddonController::previewReady);
+    connect(m_backup.get(), &BackupCoordinator::backupCreated, this, &AddonController::backupCreated);
+
+    // Browse catalog (its own model + detail fetch).
+    m_catalog = std::make_unique<CatalogService>(
+        m_registry, m_http, &m_installed, &m_busy,
+        QDir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation)).filePath(QStringLiteral("shots")));
+    connect(m_catalog.get(), &CatalogService::catalogNotice, this, &AddonController::catalogNotice);
+    connect(m_catalog.get(), &CatalogService::status, this, &AddonController::status);
+    connect(m_catalog.get(), &CatalogService::catalogDetailsReady, this,
+            &AddonController::catalogDetailsReady);
+
+    // Install / update / check / remove. Reads the current Addons folder + cp1251
+    // lazily and asks for a rescan once the on-disk set changes.
+    m_install = std::make_unique<InstallCoordinator>(
+        m_http, m_db, m_registry, &m_installed, &m_busy, [this] { return m_addonsRoot; },
+        [this] { return m_cp1251 ? TextEncoding::Cp1251 : TextEncoding::Utf8; });
+    connect(m_install.get(), &InstallCoordinator::status, this, &AddonController::status);
+    connect(m_install.get(), &InstallCoordinator::progressStatus, this, &AddonController::progressStatus);
+    connect(m_install.get(), &InstallCoordinator::recoveryRequired, this, &AddonController::recoveryRequired);
+    connect(m_install.get(), &InstallCoordinator::gitLabInstalled, this, [this](const InstallOutcome &outcome) {
+        for (const auto &addon : outcome.installed) {
+            m_installed.updateRow(addon.name, [&addon](AddonRow &row) {
+                row.sources.add({.ref = addon.sourceRef, .version = addon.trackedVersion,
+                                 .revisions = addon.revisions.isEmpty() ? std::optional<Revisions>()
+                                                                        : std::optional(addon.revisions),
+                                 .revision = addon.revision,});
+                row.sources.activate(addon.sourceRef);
+                row.sourceChosen = false;
+            });
+        }
+        m_catalog->rebind({outcome.installed.begin(), outcome.installed.end()});
+    });
+    connect(m_install.get(), &InstallCoordinator::needsRescan, this, &AddonController::rescan);
+
+    // One busy indicator for work from the controller and all coordinators.
+    connect(&m_busy, &BusyTracker::busyChanged, this, &AddonController::busyChanged);
+}
+
+AddonController::~AddonController() = default;
+
+AddonTableModel *AddonController::browseModel() noexcept { return m_catalog->model(); }
+
+CatalogSettings AddonController::catalogSettings() const
+{
+    return CatalogSettings::load(m_db);
+}
+
+Result<void> AddonController::setCatalogSettings(const CatalogSettings &config, CatalogSettings::InvalidAuthors policy)
+{
+    if (const auto saved = config.save(m_db, policy); !saved)
+        return saved;
+    const auto previous = m_registry.github().authors();
+    catalogSettings().apply(m_registry);
+    if (previous != m_registry.github().authors())
+        m_install->authorsChanged(m_registry.github().authors());
+    return {};
+}
+
+namespace {
+[[nodiscard]] bool hasDuplicate(const AddonTableModel &model, const QString &name)
+{
+    return std::ranges::any_of(model.rows(), [&name](const AddonRow &row) {
+        return row.ambiguous && row.name == name;
+    });
+}
+} // namespace
+
+QStringList AddonController::githubMirrors() const
+{
+    QStringList names;
+    for (const auto &addon : mirrorCandidates(m_db.all()))
+        if (!hasDuplicate(m_installed, addon.name))
+            names << addon.sourceRef.displayId();
+    return names;
+}
+
+void AddonController::switchToMirrors(const QStringList &confirmed)
+{
+    // A previous install must finish its provenance write before migration.
+    // Re-check here because the confirmation dialog runs a nested event loop.
+    if (m_install->installing())
+        return;
+    auto changes = mirrorCandidates(m_db.all());
+    changes.removeIf([&](const auto &addon) {
+        return hasDuplicate(m_installed, addon.name) || !confirmed.contains(addon.sourceRef.displayId());
+    });
+    if (changes.isEmpty())
+        return;
+    const auto saved = m_db.upsertMany(changes);
+    if (!saved) {
+        emit status(saved.error().message);
+        return;
+    }
+    rescan();
+    m_catalog->rebind(changes);
+    checkForUpdates();
+}
+
+// --- Backup / cloud: thin facade over BackupCoordinator ----------------------
+QString AddonController::backupRoot() const { return m_backup->backupRoot(); }
+void AddonController::setBackupRoot(const QString &path) { m_backup->setBackupRoot(path); }
+RemoteConfig AddonController::remoteConfig() const { return m_backup->remoteConfig(); }
+void AddonController::setRemoteConfig(const RemoteConfig &c) { m_backup->setRemoteConfig(c); }
+
+void AddonController::setAddonsRoot(const QString &path)
+{
+    if (path == m_addonsRoot)
+        return; // Settings applies every field on OK; an unchanged folder needs no rescan
+    m_addonsRoot = path;
+    report(m_db.setSetting(SettingsKeys::kAddonsRoot, path));
+    rescan();
+}
+
+void AddonController::useAddonsRootForThisRun(const QString &path)
+{
+    m_addonsRoot = path;
+    rescan();
+}
+
+void AddonController::setCp1251(bool on)
+{
+    m_cp1251 = on;
+    report(m_db.setSetting(SettingsKeys::kCp1251, on ? QStringLiteral("1") : QStringLiteral("0")));
+}
+
+void AddonController::report(const Result<void> &saved)
+{
+    if (!saved)
+        emit status(tr("Could not save the setting: %1").arg(saved.error().message));
+}
+
+bool AddonController::rootReady() const
+{
+    const QFileInfo dir(m_addonsRoot);
+    if (!dir.isAbsolute())
+        return false;
+    if (dir.exists())
+        return dir.isDir() && dir.isReadable() && dir.isWritable();
+    const auto found = PathDetector::findAddonsRoot(m_addonsRoot);
+    return found && *found == QDir::cleanPath(m_addonsRoot);
+}
+
+void AddonController::bindSource(const QString &name, const QString &input)
+{
+    const auto *row = m_installed.findByName(name);
+    const auto *provider = m_registry.resolve(input);
+    if (!row || !provider || row->path.isEmpty()) {
+        emit status(tr("Unrecognized source"));
+        return;
+    }
+    const auto ref = provider->parseRef(input);
+    if (!ref) {
+        emit status(ref.error().message);
+        return;
+    }
+    InstalledAddon addon;
+    addon.name = name;
+    addon.path = row->path;
+    addon.folderName = QFileInfo(row->path).fileName();
+    addon.sourceRef = *ref;
+    addon.trackedVersion = row->installedVersion;
+    if (auto result = m_db.upsert(addon); !result) {
+        emit status(result.error().message);
+        return;
+    }
+    rescan();
+    checkForUpdates();
+}
+
+void AddonController::installChoice(const InstallChoice &choice, const QString &rowName)
+{
+    if (rootReady() && (rowName.isEmpty() || m_installed.findByName(rowName)))
+        m_install->install(choice.ref, m_stop.get_token(), rowName, choice.preview);
+}
+
+void AddonController::reinstall(const QString &name)
+{
+    const auto *row = m_installed.findByName(name);
+    if (row && row->source().isValid() && rootReady())
+        m_install->reinstallRow(name, m_stop.get_token());
+}
+
+void AddonController::rescan()
+{
+    if (!rootReady()) {
+        m_installed.setRows({});
+        if (m_catalog->hasOffers())
+            m_catalog->syncInstalled();
+        return;
+    }
+    m_installed.setRows(buildInstalledRows(InstalledScanner::scan(m_addonsRoot), m_db.all(),
+                                           m_installed.rows()));
+    if (m_catalog->hasOffers())
+        m_catalog->syncInstalled();
+}
+
+// Install / update / check / remove all delegate to the coordinator, passing the
+// shared stop token so the global Cancel still aborts them.
+void AddonController::checkForUpdates()
+{
+    emit updateCheckStarted();
+    m_install->checkForUpdates(m_stop.get_token());
+}
+void AddonController::updateAll() { m_install->updateAll(m_stop.get_token()); }
+void AddonController::updateSelected(const QStringList &names) { m_install->updateSelected(names, m_stop.get_token()); }
+void AddonController::installOrUpdateRow(const QString &name)
+{
+    m_install->installOrUpdateRow(name, m_stop.get_token());
+}
+void AddonController::installCatalogRow(int browseRow)
+{
+    const AddonRow *r = m_catalog->model()->rowAt(browseRow);
+    if (r && !r->ambiguous && r->source().isValid() && rootReady())
+        m_install->install(r->source(), m_stop.get_token());
+}
+void AddonController::addByUrl(const QString &input)
+{
+    if (rootReady())
+        m_install->addByUrl(input, m_stop.get_token());
+}
+void AddonController::removeAddon(const QString &name) { m_install->removeAddon(name); }
+
+// Browse catalog delegates to its service.
+void AddonController::loadCatalog(const QString &query) { m_catalog->loadCatalog(query); }
+void AddonController::fetchCatalogDetails(int browseRow)
+{
+    m_catalog->fetchCatalogDetails(browseRow);
+}
+
+// Backup / restore / cloud all delegate to the coordinator, passing the shared
+// stop token so the global Cancel still aborts them.
+void AddonController::backupAll() { m_backup->backupAll(m_stop.get_token()); }
+void AddonController::backupSelected(const QStringList &names) { m_backup->backupSelected(names, m_stop.get_token()); }
+void AddonController::restoreFromFile(const QString &zip, std::optional<BackupService::Selection> selection)
+{
+    m_backup->restore(zip, std::move(selection), m_stop.get_token());
+}
+void AddonController::fetchRemoteBackups() { m_backup->fetchRemoteBackups(m_stop.get_token()); }
+void AddonController::clearPreview() { m_backup->clearPreview(); }
+void AddonController::previewRemote(const QString &name)
+{
+    m_backup->previewRemote(name, m_stop.get_token());
+}
+
+} // namespace aam

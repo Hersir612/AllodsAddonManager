@@ -1,0 +1,10 @@
+# Tests inherit the project configuration and switch off the checks that cannot
+# see what QtTest does (docs/guideline-exceptions.md, entries T1-T6).
+InheritParentConfig: true
+Checks: >
+  -readability-convert-member-functions-to-static,
+  -bugprone-unchecked-optional-access,
+  -cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,
+  -readability-function-cognitive-complexity,
+  -misc-const-correctness,
+  -misc-use-internal-linkage

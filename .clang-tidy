@@ -1,0 +1,42 @@
+# clang-tidy configuration for allods-addon-manager.
+#
+# Everything in the families below is on. A check that is off is listed here by
+# name and justified in docs/guideline-exceptions.md under the ID in the comment;
+# a NOLINT in the code names its check and its registry entry the same way.
+#
+#   run-clang-tidy -p build/linux-clang -quiet -header-filter="$PWD/(src|tests)/" "$PWD/(src|tests)/.*\.cpp$"
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  concurrency-*,
+  cppcoreguidelines-*,
+  misc-*,
+  modernize-*,
+  performance-*,
+  portability-*,
+  readability-*,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -readability-magic-numbers,
+  -cppcoreguidelines-owning-memory,
+  -cppcoreguidelines-avoid-const-or-ref-data-members,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-bounds-constant-array-index,
+  -cppcoreguidelines-pro-type-reinterpret-cast,
+  -cppcoreguidelines-pro-type-vararg,
+  -cppcoreguidelines-prefer-member-initializer,
+  -modernize-use-trailing-return-type,
+  -readability-identifier-length,
+  -readability-braces-around-statements,
+  -portability-avoid-pragma-once,
+  -misc-include-cleaner,
+  -performance-enum-size,
+  -readability-redundant-access-specifiers
+CheckOptions:
+  bugprone-easily-swappable-parameters.MinimumLength: 3
+  readability-implicit-bool-conversion.AllowPointerConditions: true
+  misc-non-private-member-variables-in-classes.IgnoreClassesWithAllMemberVariablesBeingPublic: true
+HeaderFilterRegex: '/(src|tests)/'
+WarningsAsErrors: '*'

@@ -1,0 +1,16 @@
+# cppcheck suppressions for allods-addon-manager. Run with:
+#   cppcheck --project=build/linux-clang/compile_commands.json \
+#     --file-filter="$PWD/src/*" \
+#     --enable=warning,style,performance,portability --library=qt --inline-suppr \
+#     --suppressions-list=cppcheck-suppressions.txt --quiet
+
+# Vendored QCoro (FetchContent) — not our code.
+*:*_deps/*
+
+# cppcheck does not model C++20 coroutines: a QCoro::Task<void> coroutine that
+# ends in an implicit co_return reads as a non-void function "missing a return".
+# False positive on doReconcileAlloder().
+missingReturn:*src/ui/InstallCoordinator.cpp
+
+# System headers we can't fix.
+missingIncludeSystem
