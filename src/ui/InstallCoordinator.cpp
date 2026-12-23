@@ -56,11 +56,11 @@ QString InstallCoordinator::progressText(const InstallProgress &progress)
     return {};
 }
 
-void InstallCoordinator::checkForUpdates(std::stop_token token, std::optional<QString> name)
+void InstallCoordinator::checkForUpdates(std::stop_token token, Check kind, std::optional<QString> name)
 {
     m_checkStop.request_stop();
     m_checkStop = std::stop_source();
-    QCoro::connect(doCheckForUpdates(std::move(token), m_checkStop, std::move(name)), this, [] {});
+    QCoro::connect(doCheckForUpdates(std::move(token), m_checkStop, kind, std::move(name)), this, [] {});
 }
 
 void InstallCoordinator::updateAll(std::stop_token token)
@@ -83,7 +83,7 @@ void InstallCoordinator::installOrUpdateRow(const QString &name, std::stop_token
     if (!r)
         return;
     if (r->phase == RowPhase::CheckError) {
-        checkForUpdates(std::move(token), name);
+        checkForUpdates(std::move(token), Check::Manual, name);
         return;
     }
     if (!r->source().isValid()) {
@@ -273,7 +273,7 @@ void addMatches(AddonRow &row, const std::vector<AddonInfo> &matches, const std:
     for (const auto *offers : {&matches, &alternatives})
         for (const auto &offer : *offers)
             row.sources.add({.ref = offer.sourceRef, .version = offer.latestVersion,
-                             .prerelease = offer.prerelease,});
+                             .prerelease = offer.prerelease, .versionOrigin = offer.versionOrigin,});
     if (ambiguous)
         row.sources.clearChoice();
 }
@@ -356,24 +356,28 @@ void InstallCoordinator::applyCheckResult(const Target &item, const Result<Relea
         });
         return;
     }
-    m_installed->updateRow(item.name, [&item, &latest](AddonRow &r) {
+    const RowSource checked{.ref = item.ref, .version = latest->version, .prerelease = latest->prerelease,
+                            .revisions = latest->deployment && !latest->deployment->dependencies.isEmpty()
+                                ? std::optional(dependencyRevisions(*latest->deployment)) : std::nullopt,
+                            .revision = latest->deployment ? latest->deployment->revision : QString(),};
+    const QPointer<InstallCoordinator> self(this);
+    m_installed->updateRow(item.name, [&checked](AddonRow &r) {
         // Remembered for the source that was asked. The user may have switched
         // the picker while the request was out: the answer is then about another
         // source than the one now in use, and says nothing about this row's state.
-        if (!r.sources.contains(item.ref))
+        if (!r.sources.contains(checked.ref))
             return;
-        r.sources.add({.ref = item.ref, .version = latest->version, .prerelease = latest->prerelease,
-                       .revisions = latest->deployment && !latest->deployment->dependencies.isEmpty()
-                           ? std::optional(dependencyRevisions(*latest->deployment)) : std::nullopt,
-                       .revision = latest->deployment ? latest->deployment->revision : QString(),});
-        if (r.source() != item.ref)
+        r.sources.add(checked);
+        if (r.source() != checked.ref)
             return;
         r.checking = false;
         r.message.clear();
-        r.latestVersion = latest->version;
+        r.latestVersion = checked.version;
         r.hasUpdate = r.updateAvailable();
         r.phase = r.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
     });
+    if (self)
+        emit releaseChecked(checked, latest->publishedAt);
 }
 
 std::vector<InstallCoordinator::Target> InstallCoordinator::rowsToCheck(const std::optional<QString> &name) const
@@ -386,8 +390,10 @@ std::vector<InstallCoordinator::Target> InstallCoordinator::rowsToCheck(const st
     return items;
 }
 
-QCoro::Task<void> InstallCoordinator::doCheckForUpdates(std::stop_token global, std::stop_source check, std::optional<QString> name)
+QCoro::Task<void> InstallCoordinator::doCheckForUpdates(std::stop_token global, std::stop_source check, Check kind,
+                                                         std::optional<QString> name)
 {
+    const auto since = kind == Check::Manual ? std::chrono::steady_clock::now() : GitHubProvider::CheckStart::min();
     const QPointer<InstallCoordinator> self(this);
     const std::stop_callback forwardCancel(global, [check] { check.request_stop(); });
     const auto token = check.get_token();
@@ -418,14 +424,15 @@ QCoro::Task<void> InstallCoordinator::doCheckForUpdates(std::stop_token global, 
     for (const auto &it : items)
         m_installed->updateRow(it.name, [](AddonRow &r) { r.checking = true; });
 
-    warnings += co_await checkTargets(std::move(items), token);
+    warnings += co_await checkTargets(std::move(items), token, since);
     if (self && !token.stop_requested()) {
         warnings.removeDuplicates();
         emit status(checkMessage(warnings, tr("Update check complete")));
     }
 }
 
-QCoro::Task<QStringList> InstallCoordinator::checkTargets(std::vector<Target> items, std::stop_token token)
+QCoro::Task<QStringList> InstallCoordinator::checkTargets(std::vector<Target> items, std::stop_token token,
+                                                           std::chrono::steady_clock::time_point since)
 {
     const QPointer<InstallCoordinator> self(this);
     QStringList warnings;
@@ -440,6 +447,10 @@ QCoro::Task<QStringList> InstallCoordinator::checkTargets(std::vector<Target> it
         // (a row restored from a database written by a build that knew more).
         std::vector<std::optional<Fetch>> fetches;
         for (const Target &item : batch) {
+            if (item.ref.type == SourceType::GitHub) {
+                fetches.emplace_back(m_registry.github().fetchLatestSince(item.ref, token, since));
+                continue;
+            }
             ISourceProvider *provider = m_registry.forType(item.ref.type);
             fetches.emplace_back(provider ? std::optional(provider->fetchLatest(item.ref, token)) : std::nullopt);
         }

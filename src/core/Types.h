@@ -81,6 +81,8 @@ struct InstallChoice {
     ReleaseInfo preview;
 };
 
+enum class VersionOrigin { Current, BuiltIn, StaleCache };
+
 // A catalog entry returned by a provider's search()/browse.
 struct AddonInfo {
     QString name;
@@ -100,6 +102,7 @@ struct AddonInfo {
     QUrl iconUrl;
     SourceRef sourceRef;
     bool prerelease = false;
+    VersionOrigin versionOrigin = VersionOrigin::Current;
 };
 
 // Extra, on-demand catalog data fetched when a row is selected (one detail call).

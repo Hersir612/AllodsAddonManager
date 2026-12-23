@@ -2,13 +2,16 @@
 #include "cli/Cli.h"
 #include "ui/SettingsKeys.h"
 #include "core/AppPaths.h"
+#include "core/Database.h"
 #include "ui/AddonController.h"
+#include "ui/AddonEncoding.h"
 #include "ui/MainWindow.h"
 
 #include <QApplication>
 #include <QIcon>
 #include <QLibraryInfo>
 #include <QLocale>
+#include <QMessageBox>
 #include <QSettings>
 #include <QStringList>
 #include <QTextStream>
@@ -105,9 +108,22 @@ int main(int argc, char **argv)
 
     installTranslations(); // load the saved UI language before any widget is built
 
-    MainWindow window;
     const QStringList args = QApplication::arguments();
-    if (const qsizetype shot = args.indexOf(QStringLiteral("--shot")); shot >= 0)
+    const qsizetype shot = args.indexOf(QStringLiteral("--shot"));
+    if (shot < 0) {
+        aam::Database db;
+        const auto ready = db.open(aam::AppPaths::databaseFile()).and_then([&db] {
+            return aam::AddonEncoding::prepare(db, aam::AddonEncoding::detect());
+        });
+        if (!ready) {
+            QMessageBox::critical(nullptr, QApplication::applicationDisplayName(), ready.error().message);
+            return 1;
+        }
+        if (!*ready)
+            return 0;
+    }
+    MainWindow window;
+    if (shot >= 0)
         return renderScreenshot(window, args.mid(shot + 1));
 
     window.show();

@@ -135,6 +135,30 @@ int AddonTableModel::columnCount(const QModelIndex &parent) const
 
 namespace {
 
+[[nodiscard]] QString versionLabel(QString version, const RowSource *source)
+{
+    if (!source)
+        return version;
+    if (version.isEmpty())
+        version = source->version;
+    if (source->prerelease)
+        version = AddonTableModel::tr("%1 (pre-release)").arg(version);
+    if (source->versionOrigin == VersionOrigin::BuiltIn)
+        return AddonTableModel::tr("%1 (built-in)").arg(version);
+    if (source->versionOrigin == VersionOrigin::StaleCache)
+        return AddonTableModel::tr("%1 (stale cache)").arg(version);
+    return version;
+}
+
+} // namespace
+
+QString AddonRow::availableLabel() const
+{
+    return versionLabel(latestVersion, sources.active());
+}
+
+namespace {
+
 QVariant displayText(const AddonRow &r, int column)
 {
     switch (column) {
@@ -143,8 +167,7 @@ QVariant displayText(const AddonRow &r, int column)
     case col(TableColumn::Current): // installed version (empty for catalog-only rows)
         return r.missing ? AddonTableModel::tr("(missing)") : r.installedVersion;
     case col(TableColumn::Available): // latest version (empty until checked)
-        return r.sources.active() && r.sources.active()->prerelease
-            ? AddonTableModel::tr("%1 (pre-release)").arg(r.latestVersion) : r.latestVersion;
+        return r.availableLabel();
     default: // Source and Action are painted by the delegate
         return {};
     }
@@ -168,8 +191,8 @@ QString toolTip(const AddonRow &r)
     if (const auto *active = r.sources.active(); active && active->revisions && r.hasUpdate)
         for (const auto &[project, sha] : active->revisions->asKeyValueRange())
             lines << QStringLiteral("→ ") + project + QLatin1Char(' ') + sha;
-    if (r.sources.active() && r.sources.active()->prerelease)
-        lines << AddonTableModel::tr("%1 (pre-release)").arg(r.latestVersion);
+    if (const auto *active = r.sources.active(); active && (active->prerelease || active->versionOrigin != VersionOrigin::Current))
+        lines << r.availableLabel();
     if (!r.tags.isEmpty())
         lines << r.tags.join(QStringLiteral(", "));
     for (const QString &extra : {r.message, r.path})
@@ -212,9 +235,7 @@ QStringList sourceLabels(const AddonRow &r)
         if (s.ref.type == SourceType::GitHub || s.ref.type == SourceType::GitLab)
             label += QStringLiteral(" · ") + s.ref.displayId();
         if (!s.version.isEmpty())
-            label += QStringLiteral(" · ") + s.version;
-        if (s.prerelease)
-            label += AddonTableModel::tr(" (pre-release)");
+            label += QStringLiteral(" · ") + versionLabel(s.version, &s);
         names << label;
     }
     return names;

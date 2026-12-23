@@ -98,7 +98,7 @@ void CatalogCard::showRow(const AddonRow *r, bool branchPicker)
         return;
     }
     m_selectedBrowseName = r->name;
-    m_catalogInfo->setText(QStringList{r->name, r->source().displayId(), r->latestVersion}.join(QStringLiteral("  ·  ")));
+    m_catalogInfo->setText(QStringList{r->name, r->source().displayId(), r->availableLabel()}.join(QStringLiteral("  ·  ")));
     if (!r->ambiguous) {
         m_catalogAction->setText(catalogActionLabel(catalogAction(r->phase, r->hasUpdate)));
         m_catalogAction->show();

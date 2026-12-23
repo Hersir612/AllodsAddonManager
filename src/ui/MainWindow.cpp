@@ -210,7 +210,7 @@ void MainWindow::scheduleStartupCheck()
             }, Qt::SingleShotConnection);
             return;
         }
-        m_controller->checkForUpdates();
+        m_controller->checkOnStartup();
     });
     timer->start(700ms);
 }

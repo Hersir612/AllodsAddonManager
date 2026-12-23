@@ -64,14 +64,83 @@ void CatalogService::syncInstalled()
                 row.phase = row.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
             }
         }
+        // Tracked sources can be absent from the offers (e.g. a bundle).
+        if (m_searchChecks)
+            for (const auto &checked : std::as_const(*m_searchChecks))
+                checked.applyTo(row);
     }
     m_browse.setRows(std::move(rows));
+}
+
+void CatalogService::CheckedRelease::applyTo(Offers &offers) const
+{
+    for (auto &offer : offers) {
+        if (!sameCatalogSource(offer.sourceRef, source.ref))
+            continue;
+        offer.latestVersion = source.version;
+        offer.prerelease = source.prerelease;
+        offer.versionOrigin = source.versionOrigin;
+        if (publishedAt.isValid())
+            offer.updatedAt = publishedAt;
+    }
+}
+
+void CatalogService::CheckedRelease::applyTo(AddonRow &row) const
+{
+    // Preserve each listed spelling and archive preference, including the
+    // installed reference when the catalog spells its GitHub name differently.
+    const auto listed = row.sources.all();
+    for (const auto &entry : listed) {
+        if (!sameCatalogSource(entry.ref, source.ref))
+            continue;
+        auto updated = source;
+        updated.ref = entry.ref;
+        row.sources.add(std::move(updated));
+    }
+    if (publishedAt.isValid() && sameCatalogSource(source.ref, row.metadataSource))
+        row.updatedAt = publishedAt;
+    if (!sameCatalogSource(row.source(), source.ref))
+        return;
+    row.latestVersion = source.version;
+    if (row.phase != RowPhase::NotInstalled) {
+        row.hasUpdate = row.updateAvailable();
+        row.phase = row.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
+    }
+}
+
+void CatalogService::releaseChecked(const RowSource &source, const QDateTime &publishedAt)
+{
+    const CheckedRelease checked{.source = source, .publishedAt = publishedAt};
+    if (m_searchChecks) {
+        // A preview or the final result may already have copied the old release.
+        m_searchChecks->removeIf([&source](const CheckedRelease &old) {
+            return sameCatalogSource(old.source.ref, source.ref);
+        });
+        m_searchChecks->append(checked);
+    }
+    checked.applyTo(m_offers);
+    // Several addons can track one repository. Don't retain model iterators
+    // across dataChanged, which may re-enter the service.
+    QStringList names;
+    for (const auto &row : m_browse.rows()) {
+        if (std::ranges::any_of(row.sources.all(), [&source](const RowSource &entry) {
+                return sameCatalogSource(entry.ref, source.ref);
+            }))
+            names.append(row.name);
+    }
+    const QPointer<CatalogService> self(this);
+    for (const auto &name : names) {
+        m_browse.updateRow(name, [&checked](AddonRow &row) { checked.applyTo(row); });
+        if (!self)
+            return;
+    }
 }
 
 void CatalogService::loadCatalog(const QString &query)
 {
     m_catalogStop.request_stop(); // the previous search, if any, no longer matters
     m_catalogStop = std::stop_source();
+    m_searchChecks.emplace();
     QCoro::connect(doLoadCatalog(query, m_catalogStop.get_token()), this, [] {});
 }
 
@@ -103,13 +172,17 @@ void CatalogService::cancel()
 {
     m_catalogStop.request_stop();
     m_detailStop.request_stop();
-    emit catalogNotice({});
+    const auto abandoned = std::exchange(m_searchChecks, std::nullopt);
+    const auto token = m_catalogStop.get_token();
+    const QPointer<CatalogService> self(this);
     // A preview may omit a chosen source. Keep that choice until the next
     // completed search can restore it.
     // The abandoned search will not deliver rows. Announce the list as it stands,
     // so a view showing "loading…" for that search goes back to showing it.
-    if (std::exchange(m_searchesInFlight, 0) > 0)
+    if (abandoned)
         m_browse.setRows(QList<AddonRow>(m_browse.rows()));
+    if (self && token == m_catalogStop.get_token())
+        emit catalogNotice({});
 }
 
 QString CatalogService::screenshotCachePath(const QString &cacheDir, const QUrl &url)
@@ -153,12 +226,15 @@ QCoro::Task<void> CatalogService::doLoadCatalog(QString query, std::stop_token t
 {
     const QPointer<CatalogService> self(this);
     const BusyScope guard(m_busy);
-    ++m_searchesInFlight;
+    if (!self || token.stop_requested())
+        co_return;
 
     const auto show = [self, token](const Offers &offers) {
-        if (!self || token.stop_requested())
+        if (!self || token.stop_requested() || !self->m_searchChecks)
             return;
         self->m_offers = offers;
+        for (const auto &checked : std::as_const(*self->m_searchChecks))
+            checked.applyTo(self->m_offers);
         self->syncInstalled();
     };
     const auto cached = m_registry.github().catalog(query.trimmed());
@@ -170,13 +246,15 @@ QCoro::Task<void> CatalogService::doLoadCatalog(QString query, std::stop_token t
     const auto result = co_await browse(&m_registry, query, token, show);
     if (!self || token.stop_requested())
         co_return;
-    m_searchesInFlight = 0;
     show(result.offers);
     if (!self || token.stop_requested())
         co_return;
+    m_searchChecks.reset();
     m_choices.clear();
     emit catalogNotice(result.warnings.isEmpty() ? QString() :
         tr("Some sources are unavailable. See Activity for details."));
+    if (!self || token.stop_requested())
+        co_return;
     QStringList messages{tr("%n result(s)", nullptr, m_browse.rowCount())};
     messages.append(warningMessages(result.warnings));
     emit status(messages.join(QStringLiteral(" · ")));

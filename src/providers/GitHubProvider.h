@@ -10,6 +10,8 @@
 #include <QObject>
 #include <QSet>
 
+#include <chrono>
+
 namespace aam {
 
 class TokenStore;
@@ -32,6 +34,12 @@ public:
     [[nodiscard]] QCoro::Task<Result<Offers>> search(QString query, std::stop_token token = {}) override;
     [[nodiscard]] HttpRequest buildDownload(const SourceRef &ref, const AssetInfo &asset) const override;
 
+    // A manual check may share an API result obtained during that check
+    // (discovery, another addon in a bundle), but not an older cache entry.
+    using CheckStart = std::chrono::steady_clock::time_point;
+    [[nodiscard]] QCoro::Task<Result<ReleaseInfo>> fetchLatestSince(SourceRef ref, std::stop_token token,
+                                                                    CheckStart since);
+
     void configure(QStringList authors, QString cacheDir);
     [[nodiscard]] const QStringList &authors() const { return m_authors; }
     [[nodiscard]] static bool validAuthor(const QString &name);
@@ -48,7 +56,10 @@ private:
     static constexpr int kConcurrency = 4;
     static constexpr int kSearchCount = 20; // one small page per interactive query
     enum class Purpose { Discovery, Direct, Search };
-    enum class CachePolicy { FreshOnly, AllowStale };
+    struct CachedList {
+        QJsonArray items;
+        VersionOrigin origin = VersionOrigin::Current;
+    };
     struct Budget {
         std::optional<int> remaining;
         qint64 reset = 0;
@@ -63,13 +74,14 @@ private:
     [[nodiscard]] Operation start(std::stop_token token) const;
     [[nodiscard]] QCoro::Task<CatalogResult> probe(Offers projects, Operation operation);
     [[nodiscard]] static Result<QJsonDocument> parseResponse(const HttpResponse &res, Budget &budget);
-    [[nodiscard]] QCoro::Task<Result<QJsonArray>> list(QString path, Purpose purpose, Operation operation);
+    [[nodiscard]] QCoro::Task<Result<QJsonArray>> list(QString path, Purpose purpose, Operation operation,
+                                                        CheckStart since = CheckStart::min());
     [[nodiscard]] QCoro::Task<Result<QJsonDocument>> request(QString path, Purpose purpose, Operation operation);
     [[nodiscard]] QCoro::Task<Result<ReleaseInfo>> fetchLatestFromTags(SourceRef ref, Operation operation);
     [[nodiscard]] QCoro::Task<void> waitForChange(std::stop_token token);
     static void applyAuth(HttpRequest &req, const QByteArray &credential);
     [[nodiscard]] QString cacheFile(const QString &path) const;
-    [[nodiscard]] std::optional<QJsonArray> cached(const QString &path, CachePolicy policy) const;
+    [[nodiscard]] std::optional<CachedList> cached(const QString &path) const;
     [[nodiscard]] Result<void> save(const QString &path, const QJsonArray &data);
 
     IHttpClient &m_http;
@@ -78,6 +90,7 @@ private:
     QString m_cacheDir;
     QHash<QString, QJsonDocument> m_memory;
     QSet<QString> m_pending;
+    QHash<QString, CheckStart> m_lastSaved;
     GitHubRequests m_requests;
     int m_active = 0;
     QHash<QByteArray, Budget> m_budgets;

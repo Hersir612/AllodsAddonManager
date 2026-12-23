@@ -31,6 +31,7 @@
 #include <QPushButton>
 #include <QTabWidget>
 #include <QUrl>
+#include <QVariant>
 #include <QFileInfo>
 #include <QScrollArea>
 
@@ -111,9 +112,14 @@ QWidget *SettingsDialog::buildGeneralPage()
 
     m_addonEncoding = new QComboBox(this);
     m_addonEncoding->setObjectName(QStringLiteral("addonEncoding"));
-    m_addonEncoding->addItem(QStringLiteral("UTF-8"), false);
-    m_addonEncoding->addItem(QStringLiteral("Windows-1251 (CP1251)"), true);
-    m_addonEncoding->setCurrentIndex(m_addonEncoding->findData(m_controller->cp1251()));
+    const auto detected = m_controller->detectedEncoding();
+    const auto autoLabel = detected
+        ? tr("Automatic (%1)").arg(*detected == TextEncoding::Utf8 ? QStringLiteral("UTF-8") : QStringLiteral("Windows-1251"))
+        : tr("Automatic (default: Windows-1251)");
+    m_addonEncoding->addItem(autoLabel, QVariant::fromValue(EncodingMode::Automatic));
+    m_addonEncoding->addItem(QStringLiteral("Windows-1251 (CP1251)"), QVariant::fromValue(EncodingMode::Cp1251));
+    m_addonEncoding->addItem(QStringLiteral("UTF-8"), QVariant::fromValue(EncodingMode::Utf8));
+    m_addonEncoding->setCurrentIndex(m_addonEncoding->findData(QVariant::fromValue(m_controller->encodingMode())));
     general->addRow(tr("Addon encoding:"), m_addonEncoding);
     auto *hint = new QLabel(tr("Applies to Russian text when you install, reinstall or update an addon."), this);
     hint->setWordWrap(true);
@@ -416,7 +422,8 @@ void SettingsDialog::apply()
     const CatalogSettings config{.authors = authors, .host = m_gitlabHost->text().trimmed(),
                                  .nameSpace = m_gitlabNamespace->text().trimmed(),
                                  .branchPicker = m_branchPicker->isChecked(),};
-    auto saved = m_controller->setCatalogSettings(config);
+    const auto mode = m_addonEncoding->currentData().value<EncodingMode>();
+    auto saved = m_controller->savePreferences(config, mode);
     if (!saved && saved.error().kind == Error::Kind::Parse) {
         const auto answer = QMessageBox::question(
             this, tr("GitHub"),
@@ -424,7 +431,7 @@ void SettingsDialog::apply()
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (answer != QMessageBox::Yes)
             return;
-        saved = m_controller->setCatalogSettings(config, CatalogSettings::InvalidAuthors::Replace);
+        saved = m_controller->savePreferences(config, mode, CatalogSettings::InvalidAuthors::Replace);
     }
     if (!saved) {
         QMessageBox::warning(this, tr("Settings"), saved.error().message);
@@ -460,7 +467,6 @@ void SettingsDialog::apply()
     if (!stored)
         QMessageBox::warning(this, tr("Settings"),
                              tr("The access tokens could not be saved:\n%1").arg(stored.error().message));
-    m_controller->setCp1251(m_addonEncoding->currentData().toBool());
     m_controller->setAddonsRoot(m_path->text().trimmed()); // last — triggers a rescan
 
     // A language switch only takes effect on the next launch (the UI is built once

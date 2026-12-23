@@ -7,12 +7,15 @@
 #include "ui/AddonTableModel.h"
 
 #include <QCoro/QCoroTask>
+#include <QDateTime>
 #include <QHash>
+#include <QList>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QUrl>
 
+#include <optional>
 #include <stop_token>
 
 namespace aam {
@@ -45,6 +48,7 @@ public:
     void loadCatalog(const QString &query);
     // Apply confirmed migrations immediately, including to a visible preview.
     void syncInstalled();
+    void releaseChecked(const RowSource &source, const QDateTime &publishedAt);
     [[nodiscard]] bool hasOffers() const { return !m_offers.empty(); }
     void rebind(const QList<InstalledAddon> &changes);
     void fetchCatalogDetails(int browseRow); // async screenshots + version history
@@ -67,6 +71,14 @@ signals:
                              const QString &versionsHtml);
 
 private:
+    struct CheckedRelease {
+        RowSource source;
+        QDateTime publishedAt;
+
+        void applyTo(Offers &offers) const;
+        void applyTo(AddonRow &row) const;
+    };
+
     // What the detail pane shows for one addon beyond its catalog row.
     struct Details {
         QStringList screenshotPaths;
@@ -94,7 +106,8 @@ private:
     Offers m_offers;
     QHash<QString, SourceRef> m_choices; // explicit picks across partial results of a search
     std::stop_source m_catalogStop; // supersedes / cancels a catalog search
-    int m_searchesInFlight = 0;     // searches started and not yet landed or abandoned
+    // Engaged only while the current search may still deliver older snapshots.
+    std::optional<QList<CheckedRelease>> m_searchChecks;
     std::stop_source m_detailStop;  // cancels a superseded catalog-detail fetch
     QHash<QString, Details> m_detailCache; // by addon name, for this session
 };

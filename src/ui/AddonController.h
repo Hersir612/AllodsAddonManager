@@ -10,11 +10,13 @@
 #include "providers/ProviderRegistry.h"
 #include "providers/Catalog.h"
 #include "ui/AddonTableModel.h"
+#include "ui/AddonEncoding.h"
 #include "ui/BusyTracker.h"
 
 #include <QObject>
 
 #include <memory>
+#include <optional>
 #include <stop_token>
 
 namespace aam {
@@ -46,18 +48,18 @@ public:
 
     [[nodiscard]] const QString &addonsRoot() const noexcept { return m_addonsRoot; }
     [[nodiscard]] bool rootReady() const;
-    [[nodiscard]] bool cp1251() const noexcept { return m_cp1251; }
+    [[nodiscard]] EncodingMode encodingMode() const noexcept { return m_encodingMode; }
+    [[nodiscard]] std::optional<TextEncoding> detectedEncoding() const noexcept { return m_detected; }
     [[nodiscard]] BusyTracker *busyTracker() noexcept { return &m_busy; }
     void setAddonsRoot(const QString &path);
     // Look at another addons folder without saving it as the user's choice.
     void useAddonsRootForThisRun(const QString &path);
-    void setCp1251(bool on);
 
     [[nodiscard]] CatalogSettings catalogSettings() const;
     [[nodiscard]] GitLabProvider &gitlab() noexcept { return m_registry.gitlab(); }
     void installChoice(const InstallChoice &choice, const QString &rowName);
-    [[nodiscard]] Result<void> setCatalogSettings(
-        const CatalogSettings &config,
+    [[nodiscard]] Result<void> savePreferences(
+        const CatalogSettings &config, EncodingMode mode,
         CatalogSettings::InvalidAuthors policy = CatalogSettings::InvalidAuthors::Preserve);
     [[nodiscard]] QStringList githubMirrors() const;
     void switchToMirrors(const QStringList &confirmed);
@@ -81,6 +83,7 @@ public slots:
     void reinstall(const QString &name);
 
     void checkForUpdates();
+    void checkOnStartup();
     void updateAll();
     void updateSelected(const QStringList &names); // install/update only the checkbox-selected addons
     void installOrUpdateRow(const QString &name); // Installed / Updates tabs
@@ -125,7 +128,8 @@ private:
     // before them.
     QString m_addonsRoot;
     QString m_startupProblem;
-    bool m_cp1251 = false;
+    const std::optional<TextEncoding> m_detected = AddonEncoding::detect();
+    EncodingMode m_encodingMode = EncodingMode::Cp1251;
     std::stop_source m_stop;
     // Concerns extracted from this controller; it stays a facade + composition root
     // and keeps owning the installed model + the rescan/provenance logic.

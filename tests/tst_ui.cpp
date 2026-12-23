@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/AppPaths.h"
+#include "core/Database.h"
 #include "providers/GitHubProvider.h"
 #include "ui/ActivityDialog.h"
 #include "ui/AddonController.h"
+#include "ui/AddonEncoding.h"
+#include "ui/SettingsKeys.h"
 #include "ui/AddonDelegate.h"
 #include "ui/AddonPage.h"
 #include "ui/BackupDialog.h"
@@ -33,6 +36,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -40,12 +44,16 @@
 #include <QSemaphore>
 #include <QSettings>
 #include <QSortFilterProxyModel>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextDocument>
 #include <QThreadPool>
 #include <QTimer>
+#include <QVariant>
 #include <QtTest>
 
 #include <QCoro/QCoroTimer>
@@ -123,6 +131,12 @@ private slots:
     void parallelInstallsSerializeOnDestination();
     void restoreReconcilesProvenance();
     void backupPreviewAndActivity();
+    void encodingDetection();
+    void encodingFirstRun();
+    void encodingMigration();
+    void failedEncodingReadStopsMigration_data();
+    void failedEncodingReadStopsMigration();
+    void failedEncodingWriteRollsBackPreferences();
     void catalogSettingsAndMirrorConsent();
     void startupDuringRestore_data();
     void startupDuringRestore();
@@ -995,6 +1009,188 @@ void TstUi::restoreReconcilesProvenance()
     QVERIFY(QFileInfo::exists(addons + u"/Meter-main/"_s + QString::fromLatin1(test::kManifestFile)));
 }
 
+void TstUi::encodingDetection()
+{
+    QCOMPARE(AddonEncoding::fromCodePage(u"1251"), TextEncoding::Cp1251);
+    QCOMPARE(AddonEncoding::fromCodePage(u"65001"), TextEncoding::Utf8);
+    QVERIFY(!AddonEncoding::fromCodePage(u"1252"));
+    QVERIFY(!AddonEncoding::fromCodePage(u""));
+    QVERIFY(!AddonEncoding::fromCodePage(u"65001x"));
+    QCOMPARE(AddonEncoding::resolve(EncodingMode::Automatic, {}), TextEncoding::Cp1251);
+    QCOMPARE(AddonEncoding::resolve(EncodingMode::Automatic, TextEncoding::Utf8), TextEncoding::Utf8);
+    QCOMPARE(AddonEncoding::resolve(EncodingMode::Automatic, TextEncoding::Cp1251), TextEncoding::Cp1251);
+    QCOMPARE(AddonEncoding::resolve(EncodingMode::Cp1251, TextEncoding::Utf8), TextEncoding::Cp1251);
+    QCOMPARE(AddonEncoding::resolve(EncodingMode::Utf8, TextEncoding::Cp1251), TextEncoding::Utf8);
+}
+
+void TstUi::encodingFirstRun()
+{
+    const QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto oldName = QCoreApplication::applicationName();
+    const auto restore = qScopeGuard([&] { QCoreApplication::setApplicationName(oldName); });
+    QCoreApplication::setApplicationName(QFileInfo(tmp.path()).fileName());
+    for (const auto detected : {TextEncoding::Utf8, TextEncoding::Cp1251}) {
+        Database db;
+        QVERIFY(db.open(u":memory:"_s));
+        QVERIFY(AddonEncoding::prepare(db, detected).value_or(false));
+        QVERIFY(AddonEncoding::load(db) == EncodingMode::Automatic);
+        QCOMPARE(db.setting(SettingsKeys::kCp1251), detected == TextEncoding::Cp1251 ? u"1"_s : u"0"_s);
+        QVERIFY(AddonEncoding::prepare(db, {}).value_or(false));
+        QVERIFY(AddonEncoding::load(db) == EncodingMode::Automatic);
+        QCOMPARE(db.setting(SettingsKeys::kCp1251), u"1"_s);
+    }
+
+    Database db;
+    QVERIFY(db.open(u":memory:"_s));
+    // Rejecting setup must leave an empty profile so a restart asks again.
+    bool offeredDefault = false;
+    const QObject context;
+    QTimer::singleShot(0, &context, [&offeredDefault] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        const auto *combo = dialog->findChild<QComboBox *>();
+        offeredDefault = combo && combo->currentData().value<EncodingMode>() == EncodingMode::Cp1251;
+        dialog->reject();
+    });
+    QVERIFY(!AddonEncoding::prepare(db, {}).value_or(true));
+    QVERIFY(offeredDefault);
+    QVERIFY(!db.hasProfileData().value_or(true));
+    QTimer::singleShot(0, &context, [] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        if (auto *combo = dialog->findChild<QComboBox *>())
+            combo->setCurrentIndex(1);
+        dialog->accept();
+    });
+    QVERIFY(AddonEncoding::prepare(db, {}).value_or(false));
+    QVERIFY(AddonEncoding::load(db) == EncodingMode::Utf8);
+    QVERIFY(AddonEncoding::prepare(db, TextEncoding::Cp1251).value_or(false));
+    QVERIFY(AddonEncoding::load(db) == EncodingMode::Utf8);
+}
+
+void TstUi::encodingMigration()
+{
+    const QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    for (const auto &legacy : {QString(), u"0"_s, u"1"_s, u"invalid"_s}) {
+        Database db;
+        QVERIFY(db.open(u":memory:"_s));
+        QVERIFY(db.setSetting(SettingsKeys::kAddonsRoot, tmp.path()));
+        if (!legacy.isNull())
+            QVERIFY(db.setSetting(SettingsKeys::kCp1251, legacy));
+        QVERIFY(AddonEncoding::prepare(db, TextEncoding::Utf8).value_or(false));
+        QVERIFY(AddonEncoding::load(db) == (legacy == u"0" ? EncodingMode::Utf8 : EncodingMode::Cp1251));
+        QCOMPARE(db.setting(SettingsKeys::kCp1251), legacy == u"0" ? u"0"_s : u"1"_s);
+        QVERIFY(AddonEncoding::save(db, EncodingMode::Automatic, TextEncoding::Utf8));
+        QVERIFY(AddonEncoding::load(db) == EncodingMode::Automatic);
+        QVERIFY(AddonEncoding::save(db, EncodingMode::Cp1251, TextEncoding::Utf8));
+        QVERIFY(AddonEncoding::load(db) == EncodingMode::Cp1251);
+    }
+    Database closed;
+    QVERIFY(!AddonEncoding::prepare(closed, {}));
+    QVERIFY(!AddonEncoding::save(closed, EncodingMode::Automatic, {}));
+}
+
+void TstUi::failedEncodingReadStopsMigration_data()
+{
+    QTest::addColumn<QString>("key");
+    QTest::newRow("automatic") << QString(SettingsKeys::kAutoEncoding);
+    QTest::newRow("legacy") << QString(SettingsKeys::kCp1251);
+}
+
+void TstUi::failedEncodingReadStopsMigration()
+{
+    QFETCH(QString, key);
+    const QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto path = tmp.filePath(u"profile.db"_s);
+    Database db;
+    QVERIFY(db.open(path));
+    QVERIFY(AddonEncoding::save(db, EncodingMode::Automatic, TextEncoding::Cp1251));
+    const auto name = u"encoding-read"_s;
+    const auto cleanup = qScopeGuard([&name] { QSqlDatabase::removeDatabase(name); });
+    auto raw = QSqlDatabase::addDatabase(u"QSQLITE"_s, name);
+    raw.setDatabaseName(path);
+    QVERIFY2(raw.open(), qPrintable(raw.lastError().text()));
+    QSqlQuery query(raw);
+    // EXISTS still works. Reading the selected value raises an integer overflow.
+    QVERIFY(query.exec(u"ALTER TABLE settings RENAME TO original_settings"_s));
+    QVERIFY(query.exec(u"CREATE VIEW settings AS SELECT key, CASE WHEN key='%1' "
+                       "THEN abs(-9223372036854775808) ELSE value END AS value FROM original_settings"_s.arg(key)));
+    QVERIFY(db.hasProfileData().value_or(false));
+    QVERIFY(!AddonEncoding::load(db));
+    const auto ready = AddonEncoding::prepare(db, TextEncoding::Utf8);
+    QVERIFY(!ready);
+    QCOMPARE(ready.error().kind, Error::Kind::Io);
+    QVERIFY(query.exec(u"DROP VIEW settings"_s));
+    QVERIFY(query.exec(u"ALTER TABLE original_settings RENAME TO settings"_s));
+    QVERIFY(AddonEncoding::load(db) == EncodingMode::Automatic);
+    QCOMPARE(db.setting(SettingsKeys::kCp1251), u"1"_s);
+}
+
+void TstUi::failedEncodingWriteRollsBackPreferences()
+{
+    const QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto oldName = QCoreApplication::applicationName();
+    const auto oldOrg = QCoreApplication::organizationName();
+    const bool testMode = QStandardPaths::isTestModeEnabled();
+    const auto restore = qScopeGuard([&] {
+        QCoreApplication::setApplicationName(oldName);
+        QCoreApplication::setOrganizationName(oldOrg);
+        QStandardPaths::setTestModeEnabled(testMode);
+    });
+    QStandardPaths::setTestModeEnabled(true);
+    QCoreApplication::setApplicationName(QFileInfo(tmp.path()).fileName());
+    QCoreApplication::setOrganizationName(u"AllodsAddonManagerTests"_s);
+    Database db;
+    QVERIFY(db.open(AppPaths::databaseFile()));
+    QVERIFY(db.setSetting(SettingsKeys::kCp1251, u"1"_s));
+    const auto name = u"encoding-write"_s;
+    const auto cleanup = qScopeGuard([&name] { QSqlDatabase::removeDatabase(name); });
+    auto raw = QSqlDatabase::addDatabase(u"QSQLITE"_s, name);
+    raw.setDatabaseName(AppPaths::databaseFile());
+    QVERIFY2(raw.open(), qPrintable(raw.lastError().text()));
+    QSqlQuery query(raw);
+    QVERIFY(query.exec(u"CREATE TRIGGER reject_cp BEFORE INSERT ON settings WHEN NEW.key = 'cp1251' "
+                       "BEGIN SELECT RAISE(ABORT, 'rejected'); END"_s));
+
+    AddonController controller;
+    const bool autoUpdate = UpdateChecker::autoUpdateEnabled();
+    bool warned = false;
+    SettingsDialog dialog(&controller);
+    auto *picker = dialog.findChild<QCheckBox *>(u"gitlabBranchPicker"_s);
+    auto *encoding = dialog.findChild<QComboBox *>(u"addonEncoding"_s);
+    auto *updates = dialog.findChild<QCheckBox *>(u"appAutoUpdate"_s);
+    auto *buttons = dialog.findChild<QDialogButtonBox *>();
+    QVERIFY(picker && encoding && updates && buttons);
+    auto *ok = buttons->button(QDialogButtonBox::Ok);
+    QVERIFY(ok);
+    QVERIFY(!picker->isChecked());
+    picker->setChecked(true);
+    updates->setChecked(!autoUpdate);
+    encoding->setCurrentIndex(encoding->findData(QVariant::fromValue(EncodingMode::Utf8)));
+    QTimer::singleShot(0, &dialog, [&warned] {
+        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+            warned = true;
+            box->accept();
+        }
+    });
+    ok->click();
+    QVERIFY(warned);
+    QVERIFY(dialog.result() != QDialog::Accepted);
+    dialog.reject();
+    QVERIFY(!controller.catalogSettings().branchPicker);
+    QCOMPARE(controller.encodingMode(), EncodingMode::Cp1251);
+    QCOMPARE(UpdateChecker::autoUpdateEnabled(), autoUpdate);
+    QVERIFY(db.setting(SettingsKeys::kAutoEncoding).isNull());
+    QCOMPARE(db.setting(SettingsKeys::kCp1251), u"1"_s);
+    QVERIFY(db.setting(u"githubAuthors"_s).isNull());
+}
+
 void TstUi::catalogSettingsAndMirrorConsent()
 {
     using namespace Qt::StringLiterals;
@@ -1027,8 +1223,12 @@ void TstUi::catalogSettingsAndMirrorConsent()
         SettingsDialog dialog(&controller);
         auto *encoding = dialog.findChild<QComboBox *>(u"addonEncoding"_s);
         QVERIFY(encoding);
-        QCOMPARE(encoding->currentText(), u"UTF-8"_s);
-        encoding->setCurrentIndex(encoding->findData(true));
+        QCOMPARE(encoding->count(), 3);
+        QCOMPARE(encoding->currentData().value<EncodingMode>(), EncodingMode::Cp1251);
+        encoding->setCurrentIndex(encoding->findData(QVariant::fromValue(EncodingMode::Automatic)));
+        QVERIFY(encoding->currentText().contains(u"Automatic"));
+        QVERIFY(encoding->currentText().contains(controller.detectedEncoding() == TextEncoding::Utf8 ? u"UTF-8"_s : u"Windows-1251"_s));
+        encoding->setCurrentIndex(encoding->findData(QVariant::fromValue(EncodingMode::Cp1251)));
         QCOMPARE(encoding->currentText(), u"Windows-1251 (CP1251)"_s);
         auto *picker = dialog.findChild<QCheckBox *>(u"gitlabBranchPicker"_s);
         QVERIFY(picker);
@@ -1074,13 +1274,14 @@ void TstUi::catalogSettingsAndMirrorConsent()
         const bool current = UpdateChecker::autoUpdateEnabled();
         SettingsDialog settings(&reopened);
         auto *encoding = settings.findChild<QComboBox *>(u"addonEncoding"_s);
-        QVERIFY(encoding && encoding->currentData().toBool());
-        encoding->setCurrentIndex(encoding->findData(false));
+        QVERIFY(encoding);
+        QCOMPARE(encoding->currentData().value<EncodingMode>(), EncodingMode::Cp1251);
+        encoding->setCurrentIndex(encoding->findData(QVariant::fromValue(EncodingMode::Utf8)));
         auto *check = settings.findChild<QCheckBox *>(u"appAutoUpdate"_s);
         QVERIFY(check);
         check->setChecked(!current);
         settings.reject();
-        QVERIFY(reopened.cp1251());
+        QCOMPARE(reopened.encodingMode(), EncodingMode::Cp1251);
         QCOMPARE(UpdateChecker::autoUpdateEnabled(), current);
         AddonPage page(AddonPage::Kind::Installed, &reopened, nullptr);
         AddonRow first;

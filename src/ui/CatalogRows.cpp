@@ -23,6 +23,7 @@ namespace {
     r.description = info.description;
     r.previewBody = info.previewBody;
     r.gameVersion = info.gameVersion;
+    r.metadataSource = info.sourceRef;
     r.updatedAt = info.updatedAt;
     r.createdAt = info.createdAt;
     r.downloadsMonth = info.downloadsMonth;
@@ -69,7 +70,8 @@ QList<AddonRow> buildCatalogRows(const std::vector<AddonInfo> &offers, const QLi
         row.name = group.name;
         const AddonRow *installedRow = nullptr;
         for (const auto &info : group.sources) {
-            row.sources.add({.ref = info.sourceRef, .version = info.latestVersion, .prerelease = info.prerelease});
+            row.sources.add({.ref = info.sourceRef, .version = info.latestVersion, .prerelease = info.prerelease,
+                             .versionOrigin = info.versionOrigin,});
             if (row.description.isEmpty())
                 row.description = info.description;
             if (!installedRow)

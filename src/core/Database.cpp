@@ -322,16 +322,42 @@ Result<void> Database::remove(const QString &name)
     return {};
 }
 
-QString Database::setting(const QString &key, const QString &def) const
+Result<bool> Database::hasProfileData() const
 {
     if (!m_open)
-        return def;
+        return std::unexpected(notOpen());
     QSqlQuery q(QSqlDatabase::database(m_connName));
-    q.prepare(QStringLiteral("SELECT value FROM settings WHERE key=?"));
-    q.addBindValue(key);
-    if (q.exec() && q.next())
-        return q.value(0).toString();
-    return def;
+    if (!q.exec(QStringLiteral("SELECT EXISTS(SELECT 1 FROM settings) OR EXISTS(SELECT 1 FROM addons)")) || !q.next())
+        return std::unexpected(sqlError(QLatin1StringView("checking the addon profile"), q));
+    return q.value(0).toBool();
+}
+
+Result<QMap<QString, QString>> Database::readSettings(const QStringList &keys) const
+{
+    if (!m_open)
+        return std::unexpected(notOpen());
+    QMap<QString, QString> values;
+    if (keys.isEmpty())
+        return values;
+    const auto placeholders = QStringList(keys.size(), QStringLiteral("?")).join(u',');
+    QSqlQuery q(QSqlDatabase::database(m_connName));
+    if (!q.prepare(QStringLiteral("SELECT key, value FROM settings WHERE key IN (%1)").arg(placeholders)))
+        return std::unexpected(sqlError(QLatin1StringView("preparing a settings read"), q));
+    for (const auto &key : keys)
+        q.addBindValue(key);
+    if (!q.exec())
+        return std::unexpected(sqlError(QLatin1StringView("reading settings"), q));
+    while (q.next())
+        values.insert(q.value(0).toString(), q.value(1).toString());
+    if (q.lastError().isValid())
+        return std::unexpected(sqlError(QLatin1StringView("reading settings"), q));
+    return values;
+}
+
+QString Database::setting(const QString &key, const QString &def) const
+{
+    const auto values = readSettings({key});
+    return values ? values->value(key, def) : def;
 }
 
 Result<void> Database::setSetting(const QString &key, const QString &value)
@@ -339,7 +365,7 @@ Result<void> Database::setSetting(const QString &key, const QString &value)
     return setSettings({{key, value}});
 }
 
-Result<void> Database::setSettings(const QList<std::pair<QString, QString>> &values)
+Result<void> Database::setSettings(const SettingsBatch &values)
 {
     if (!m_open)
         return std::unexpected(notOpen());
@@ -347,9 +373,12 @@ Result<void> Database::setSettings(const QList<std::pair<QString, QString>> &val
     if (!d.transaction())
         return std::unexpected(Error::io(QStringLiteral("database: cannot start a transaction")));
     QSqlQuery q(d);
-    q.prepare(QStringLiteral(
-        "INSERT INTO settings (key, value) VALUES (?,?)"
-        " ON CONFLICT(key) DO UPDATE SET value=excluded.value"));
+    if (!q.prepare(QStringLiteral(
+            "INSERT INTO settings (key, value) VALUES (?,?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value"))) {
+        return rollbackChecked(d, q, m_connName, m_open,
+                               sqlError(QLatin1StringView("preparing a setting write"), q));
+    }
     for (const auto &[key, value] : values) {
         q.addBindValue(key);
         q.addBindValue(value);

@@ -4,12 +4,14 @@
 #include "core/Installer.h"
 
 #include <QCoro/QCoroTask>
+#include <QDateTime>
 #include <QMap>
 #include <QObject>
 #include <QSet>
 #include <QString>
 #include <QStringList>
 
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <stop_token>
@@ -22,6 +24,7 @@ class IHttpClient;
 class Database;
 class AddonTableModel;
 class BusyTracker;
+struct RowSource;
 
 // Owns the install / update / check / remove concern, extracted from
 // AddonController. It mutates the installed model in place during an operation and
@@ -42,7 +45,8 @@ public:
     InstallCoordinator(InstallCoordinator &&) = delete("owns pending operations");
     InstallCoordinator &operator=(InstallCoordinator &&) = delete("owns pending operations");
 
-    void checkForUpdates(std::stop_token token, std::optional<QString> name = std::nullopt);
+    enum class Check { Manual, Background };
+    void checkForUpdates(std::stop_token token, Check kind = Check::Manual, std::optional<QString> name = std::nullopt);
     void authorsChanged(const QStringList &authors);
     [[nodiscard]] bool installing() const noexcept { return !m_inFlight.isEmpty(); }
     void updateAll(std::stop_token token);
@@ -57,6 +61,7 @@ signals:
     void status(const QString &msg);
     void progressStatus(const QString &msg);
     void recoveryRequired(const aam::Error &error);
+    void releaseChecked(const RowSource &source, const QDateTime &publishedAt);
     void gitLabInstalled(const InstallOutcome &outcome);
     void needsRescan(); // the on-disk addon set changed
 
@@ -71,8 +76,10 @@ private:
     // Write the outcome of one check into the addon's row.
     void applyCheckResult(const Target &item, const Result<ReleaseInfo> &latest, QStringList &warnings);
 
-    QCoro::Task<void> doCheckForUpdates(std::stop_token global, std::stop_source check, std::optional<QString> name);
-    QCoro::Task<QStringList> checkTargets(std::vector<Target> items, std::stop_token token);
+    QCoro::Task<void> doCheckForUpdates(std::stop_token global, std::stop_source check, Check kind,
+                                        std::optional<QString> name);
+    QCoro::Task<QStringList> checkTargets(std::vector<Target> items, std::stop_token token,
+                                         std::chrono::steady_clock::time_point since);
     QCoro::Task<QStringList> reconcileSources(std::stop_token token);
     enum class Outcome { Updated, Failed, Skipped, Cancelled };
     QCoro::Task<Outcome> doInstall(SourceRef ref, QString rowName, std::stop_token token,

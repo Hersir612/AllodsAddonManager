@@ -67,7 +67,10 @@ constexpr QLatin1StringView kNamespace("gitlabBrowseNamespace");
 
 Result<QStringList> CatalogSettings::loadAuthors(const Database &db)
 {
-    return parseAuthors(db.setting(kAuthors));
+    const auto stored = db.readSettings({kAuthors});
+    if (!stored)
+        return std::unexpected(stored.error());
+    return parseAuthors(stored->value(kAuthors));
 }
 
 CatalogSettings CatalogSettings::load(const Database &db)
@@ -87,7 +90,7 @@ CatalogSettings CatalogSettings::load(const Database &db)
     return config;
 }
 
-Result<void> CatalogSettings::save(Database &db, InvalidAuthors policy) const
+Result<SettingsBatch> CatalogSettings::settings(const Database &db, InvalidAuthors policy) const
 {
     if (!validAuthors(authors))
         return std::unexpected(invalidAuthors());
@@ -95,15 +98,28 @@ Result<void> CatalogSettings::save(Database &db, InvalidAuthors policy) const
         if (const auto original = loadAuthors(db); !original)
             return std::unexpected(original.error());
     }
-    return db.setSettings({{kAuthors, authors.isEmpty() ? u""_s : authors.join(u',')},
-                           {kHost, host}, {kNamespace, nameSpace}, {kBranchPicker, branchPicker ? u"1"_s : u"0"_s},});
+    return SettingsBatch{{kAuthors, authors.isEmpty() ? u""_s : authors.join(u',')},
+                         {kHost, host}, {kNamespace, nameSpace}, {kBranchPicker, branchPicker ? u"1"_s : u"0"_s},};
+}
+
+Result<void> CatalogSettings::save(Database &db, InvalidAuthors policy) const
+{
+    return settings(db, policy).and_then([&db](const SettingsBatch &values) { return db.setSettings(values); });
 }
 
 void CatalogSettings::apply(ProviderRegistry &registry) const
 {
     const auto cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
     registry.github().configure(authors, cache.isEmpty() ? QString() : cache + u"/github"_s);
-    registry.gitlab().setBrowseSource(host, nameSpace);
+    registry.gitlab().setBrowseSource(host.isEmpty() ? QString(Defaults::kGitLabBrowseHost) : host, nameSpace);
+}
+
+bool sameCatalogSource(const SourceRef &left, const SourceRef &right)
+{
+    if (left.type == SourceType::GitHub && right.type == SourceType::GitHub)
+        return left.owner.compare(right.owner, Qt::CaseInsensitive) == 0
+            && left.repo.compare(right.repo, Qt::CaseInsensitive) == 0;
+    return left == right;
 }
 
 std::vector<CatalogGroup> groupOffers(const Offers &offers, const QStringList &authors)
@@ -130,9 +146,7 @@ std::vector<CatalogGroup> groupOffers(const Offers &offers, const QStringList &a
         }
         auto &group = groups.at(indices.value(key)).sources;
         if (std::ranges::none_of(group, [&](const AddonInfo &existing) {
-                if (info.sourceRef.type == SourceType::GitHub && existing.sourceRef.type == SourceType::GitHub)
-                    return existing.sourceRef.displayId().compare(info.sourceRef.displayId(), Qt::CaseInsensitive) == 0;
-                return existing.sourceRef == info.sourceRef;
+                return sameCatalogSource(existing.sourceRef, info.sourceRef);
             }))
             group.push_back(info);
     }

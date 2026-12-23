@@ -5,13 +5,17 @@
 #include "core/Types.h"
 
 #include <QList>
+#include <QMap>
 #include <QString>
+#include <QStringList>
 
 #include <optional>
 #include <span>
 #include <utility>
 
 namespace aam {
+
+using SettingsBatch = QList<std::pair<QString, QString>>;
 
 // Persistent provenance store (SQLite). The DB — not the manifest — is the
 // source of truth for "what we installed and from where". One connection, used
@@ -39,10 +43,13 @@ public:
     [[nodiscard]] Result<QList<std::pair<QString, QString>>> installPathOwners() const;
     [[nodiscard]] Result<void> remove(const QString &name);
 
+    [[nodiscard]] Result<bool> hasProfileData() const;
+    // One snapshot. Absent keys are omitted and failed reads return an error.
+    [[nodiscard]] Result<QMap<QString, QString>> readSettings(const QStringList &keys) const;
     [[nodiscard]] QString setting(const QString &key, const QString &def = {}) const;
     [[nodiscard]] Result<void> setSetting(const QString &key, const QString &value);
     // Several settings in one transaction: all of them are stored, or none.
-    [[nodiscard]] Result<void> setSettings(const QList<std::pair<QString, QString>> &values);
+    [[nodiscard]] Result<void> setSettings(const SettingsBatch &values);
 
 private:
     QString m_connName;

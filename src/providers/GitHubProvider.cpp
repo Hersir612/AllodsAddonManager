@@ -165,6 +165,7 @@ namespace {
     for (const auto &seed : kGitHubSeed) {
         if (seed.owner.compare(info.author, Qt::CaseInsensitive) == 0
             && seed.repo.compare(info.name, Qt::CaseInsensitive) == 0) {
+            info.versionOrigin = VersionOrigin::BuiltIn;
             info.latestVersion = seed.version.toString();
             info.prerelease = seed.prerelease;
             info.fileName = seed.file.toString();
@@ -189,10 +190,15 @@ namespace {
 
 QCoro::Task<Result<ReleaseInfo>> GitHubProvider::fetchLatest(SourceRef ref, std::stop_token token)
 {
+    return fetchLatestSince(std::move(ref), std::move(token), CheckStart::min());
+}
+
+QCoro::Task<Result<ReleaseInfo>> GitHubProvider::fetchLatestSince(SourceRef ref, std::stop_token token, CheckStart since)
+{
     if (!isGitHubName(ref.owner) || !isGitHubName(ref.repo))
         co_return std::unexpected(Error::parse(u"Invalid GitHub owner/repo"_s));
     const auto operation = start(std::move(token));
-    const auto items = co_await list(releases(ref), Purpose::Direct, operation);
+    const auto items = co_await list(releases(ref), Purpose::Direct, operation, since);
     if (!items)
         co_return std::unexpected(items.error());
     if (items->isEmpty())
@@ -229,14 +235,15 @@ std::vector<AddonInfo> GitHubProvider::catalog(const QString &query) const
 {
     std::vector<AddonInfo> out;
     for (const QString &owner : m_authors) {
-        const auto listing = cached(repositories(owner), CachePolicy::AllowStale);
-        const auto repos = listing ? *listing : seedRepositories(owner);
+        const auto listing = cached(repositories(owner));
+        const auto repos = listing ? listing->items : seedRepositories(owner);
         for (auto &info : candidates(repos, owner)) {
             if (!info.name.contains(query, Qt::CaseInsensitive) && !owner.contains(query, Qt::CaseInsensitive)
                 && !info.description.contains(query, Qt::CaseInsensitive))
                 continue;
-            if (const auto items = cached(releases(info.sourceRef), CachePolicy::AllowStale)) {
-                if (applyRelease(info, *items))
+            if (const auto items = cached(releases(info.sourceRef))) {
+                info.versionOrigin = items->origin;
+                if (applyRelease(info, items->items))
                     out.push_back(std::move(info));
                 continue;
             }
@@ -294,9 +301,13 @@ QCoro::Task<CatalogResult> GitHubProvider::probe(Offers projects, Operation oper
                 result.warnings.append(items.error());
             if (operation.token.stop_requested())
                 continue; // drain this batch even when cancelled
-            const auto data = items ? std::optional(*items) : cached(releases(info.sourceRef), CachePolicy::AllowStale);
-            if (data && applyRelease(info, *data))
+            if (items) {
+                if (applyRelease(info, *items))
+                    result.offers.push_back(std::move(info));
+            } else if (const auto saved = cached(releases(info.sourceRef)); saved && applyRelease(info, saved->items)) {
+                info.versionOrigin = saved->origin;
                 result.offers.push_back(std::move(info));
+            }
         }
     }
     co_return result;

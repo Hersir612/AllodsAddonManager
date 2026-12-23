@@ -58,13 +58,18 @@ void AddonController::cancel()
 AddonController::AddonController(QObject *parent)
     : QObject(parent)
 {
-    if (const auto opened = m_db.open(AppPaths::databaseFile()); !opened)
-        m_startupProblem = opened.error().message;
-    else if (const auto authors = CatalogSettings::loadAuthors(m_db); !authors)
-        m_startupProblem = authors.error().message;
+    const auto encoding = m_db.open(AppPaths::databaseFile()).and_then([this] {
+        return AddonEncoding::load(m_db);
+    });
+    if (!encoding) {
+        m_startupProblem = encoding.error().message;
+    } else {
+        m_encodingMode = *encoding;
+        if (const auto authors = CatalogSettings::loadAuthors(m_db); !authors)
+            m_startupProblem = authors.error().message;
+    }
 
     m_addonsRoot = m_db.setting(SettingsKeys::kAddonsRoot);
-    m_cp1251 = m_db.setting(SettingsKeys::kCp1251) == QLatin1String("1");
     if (m_addonsRoot.isEmpty()) {
         const auto candidates = PathDetector::detectCandidates();
         if (candidates.size() == 1)
@@ -104,11 +109,11 @@ AddonController::AddonController(QObject *parent)
     connect(m_catalog.get(), &CatalogService::catalogDetailsReady, this,
             &AddonController::catalogDetailsReady);
 
-    // Install / update / check / remove. Reads the current Addons folder + cp1251
+    // Install / update / check / remove. Reads the current Addons folder + encoding
     // lazily and asks for a rescan once the on-disk set changes.
     m_install = std::make_unique<InstallCoordinator>(
         m_http, m_db, m_registry, &m_installed, &m_busy, [this] { return m_addonsRoot; },
-        [this] { return m_cp1251 ? TextEncoding::Cp1251 : TextEncoding::Utf8; });
+        [this] { return AddonEncoding::resolve(m_encodingMode, m_detected); });
     connect(m_install.get(), &InstallCoordinator::status, this, &AddonController::status);
     connect(m_install.get(), &InstallCoordinator::progressStatus, this, &AddonController::progressStatus);
     connect(m_install.get(), &InstallCoordinator::recoveryRequired, this, &AddonController::recoveryRequired);
@@ -125,6 +130,7 @@ AddonController::AddonController(QObject *parent)
         }
         m_catalog->rebind({outcome.installed.begin(), outcome.installed.end()});
     });
+    connect(m_install.get(), &InstallCoordinator::releaseChecked, m_catalog.get(), &CatalogService::releaseChecked);
     connect(m_install.get(), &InstallCoordinator::needsRescan, this, &AddonController::rescan);
 
     // One busy indicator for work from the controller and all coordinators.
@@ -140,12 +146,18 @@ CatalogSettings AddonController::catalogSettings() const
     return CatalogSettings::load(m_db);
 }
 
-Result<void> AddonController::setCatalogSettings(const CatalogSettings &config, CatalogSettings::InvalidAuthors policy)
+Result<void> AddonController::savePreferences(const CatalogSettings &config, EncodingMode mode,
+                                              CatalogSettings::InvalidAuthors policy)
 {
-    if (const auto saved = config.save(m_db, policy); !saved)
+    auto values = config.settings(m_db, policy);
+    if (!values)
+        return std::unexpected(values.error());
+    values->append(AddonEncoding::settings(mode, m_detected));
+    if (const auto saved = m_db.setSettings(*values); !saved)
         return saved;
+    m_encodingMode = mode;
     const auto previous = m_registry.github().authors();
-    catalogSettings().apply(m_registry);
+    config.apply(m_registry);
     if (previous != m_registry.github().authors())
         m_install->authorsChanged(m_registry.github().authors());
     return {};
@@ -210,12 +222,6 @@ void AddonController::useAddonsRootForThisRun(const QString &path)
 {
     m_addonsRoot = path;
     rescan();
-}
-
-void AddonController::setCp1251(bool on)
-{
-    m_cp1251 = on;
-    report(m_db.setSetting(SettingsKeys::kCp1251, on ? QStringLiteral("1") : QStringLiteral("0")));
 }
 
 void AddonController::report(const Result<void> &saved)
@@ -291,6 +297,12 @@ void AddonController::rescan()
 
 // Install / update / check / remove all delegate to the coordinator, passing the
 // shared stop token so the global Cancel still aborts them.
+void AddonController::checkOnStartup()
+{
+    emit updateCheckStarted();
+    m_install->checkForUpdates(m_stop.get_token(), InstallCoordinator::Check::Background);
+}
+
 void AddonController::checkForUpdates()
 {
     emit updateCheckStarted();

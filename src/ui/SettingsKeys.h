@@ -9,6 +9,7 @@ namespace aam::SettingsKeys {
 
 // --- In the provenance database (Database::setting) --------------------------
 inline constexpr QLatin1StringView kAddonsRoot("addonsRoot");
+inline constexpr QLatin1StringView kAutoEncoding("autoAddonEncoding");
 inline constexpr QLatin1StringView kCp1251("cp1251");
 inline constexpr QLatin1StringView kBackupRoot("backupRoot");
 

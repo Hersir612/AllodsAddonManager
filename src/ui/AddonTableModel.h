@@ -33,6 +33,7 @@ struct RowSource {
     SourceRef ref;
     QString version; // latest version at this source (may be empty)
     bool prerelease = false;
+    VersionOrigin versionOrigin = VersionOrigin::Current;
     std::optional<Revisions> revisions = std::nullopt; // dependency commit SHAs at this source
     QString revision{}; // main addon commit SHA (branch/deployment sources; empty for releases)
 };
@@ -90,12 +91,14 @@ struct AddonRow {
     QString description;      // catalog description (alloder = HTML); shown in the detail pane
     QString previewBody;      // short plain summary (fallback when description is empty)
     QString gameVersion;      // Allods patch the addon targets
+    SourceRef metadataSource; // catalog offer that supplied the description and date
     QDateTime updatedAt;      // catalog: last updated
     QDateTime createdAt;      // catalog: first published
     int downloadsMonth = 0;   // catalog: downloads in the last month
     QString installedRevision;        // main addon commit SHA on disk (branch installs only)
     Revisions installedRevisions;     // dependency project -> commit SHA on disk
     [[nodiscard]] bool updateAvailable() const;
+    [[nodiscard]] QString availableLabel() const;
     QString installedVersion; // empty for catalog-only rows
     QString latestVersion;
     QString message;          // error text / current phase label

@@ -57,7 +57,8 @@ Development takes place on GitLab. GitHub mirrors the source and releases starti
   (`Mods/Addons/<N>/…`, `<N>/…`, `<repo>-<sha>/…/<N>/…`) and multi-addon bundles. Downloads stream to disk and
   extraction runs on a worker thread — both drive a per-row progress bar; the UI never blocks.
 - **`.pak` = zip.** alloder's `.pak` files are ZIPs; one libarchive path covers every source.
-- **Addon encoding** in Settings → General selects UTF-8 (default) or Windows-1251 (CP1251).
+- **Addon encoding** in Settings → General offers Automatic, Windows-1251 (CP1251) and UTF-8.
+  Automatic shows the effective encoding and uses Windows-1251 as its fallback.
   AAM prefers the matching release archive and converts `Scripts/Locales/rus.lua` if needed.
   Reinstall an existing addon to apply the choice without waiting for an update.
 - **Wine/Proton aware** path detection on Linux; native drive probing on Windows.
@@ -183,7 +184,15 @@ cmake --preset linux-release -DAAM_PGO=use      && cmake --build --preset linux-
 ./build/linux-debug/allods-addon-manager
 ```
 
-On first run, use **Find game** or select the game or Addons folder manually. If one client was
+On first launch, AAM checks the Windows system ANSI code page before looking for a game folder.
+It selects Automatic for 1251 (Windows-1251) or 65001 (UTF-8). This is a hint about the game.
+If Cyrillic text displays incorrectly, select the other encoding manually and reinstall the affected addons.
+If the code page is unknown, including on native Linux, confirm Windows-1251 or select UTF-8 to continue.
+Closing the prompt exits setup. After an upgrade AAM keeps either saved encoding without prompting
+and uses Windows-1251 if no valid preference exists. The headless `--install` command still uses
+UTF-8 unless you pass `--cp1251`.
+
+Use **Find game** or select the game or Addons folder manually. If one client was
 detected, AAM already shows its addons. **Browse** works before setup. Open **Settings** to
 change folders, language, sources, cloud storage or application updates.
 
@@ -213,8 +222,11 @@ a ZIP or PAK asset. The newest packaged stable release wins, with a labelled pre
 A direct repository link can still install a tag when there are no releases. The installer checks the
 game manifest before replacing any installed files.
 
-The one-hour disk cache is shared by browsing, installs and update checks. GitHub API calls run at most
-four at a time. Discovery leaves six requests for direct lookups once GitHub reports its quota.
+Browsing, installs and automatic checks share a one-hour GitHub disk cache. **Check** requests fresh
+release information for installed GitHub addons, even within that hour. A successful check also updates
+the open catalog for the matching source. The catalog labels versions from the built-in index and
+expired cache until an API response replaces them. Different sources can publish at different times.
+GitHub API calls run at most four at a time. Discovery leaves six requests for direct lookups once GitHub reports its quota.
 When the quota runs low, the catalog keeps the saved data and reports a local retry time.
 A GitHub token is optional.
 
@@ -407,6 +419,9 @@ cppcheck --project=build/linux-clang/compile_commands.json --file-filter="$PWD/s
 ```
 
 ## Status
+
+**v0.9.1** — Manual checks refresh GitHub releases in the open catalog. AAM can detect the Windows
+code page on first launch and preserves the selected addon encoding across upgrades.
 
 **v0.9.0** — Application updates can use the GitHub mirror. You can cancel a check or download in
 **Settings → App updates**. AAM rejects stale mirrors and packages whose signed version differs from the tag.

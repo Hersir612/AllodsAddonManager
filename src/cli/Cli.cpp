@@ -382,7 +382,12 @@ QCoro::Task<ExitCode> browseTask(aam::ProviderRegistry *reg, QString query)
         out << "  " << group.name;
         for (const auto &info : group.sources) {
             out << "  [" << sourceTypeName(info.sourceRef.type) << " " << info.sourceRef.displayId()
-                << " " << info.latestVersion << (info.prerelease ? " (pre-release)" : "") << "]";
+                << " " << info.latestVersion << (info.prerelease ? " (pre-release)" : "");
+            if (info.versionOrigin == aam::VersionOrigin::BuiltIn)
+                out << " (built-in)";
+            else if (info.versionOrigin == aam::VersionOrigin::StaleCache)
+                out << " (stale cache)";
+            out << "]";
         }
         out << "\n";
     }

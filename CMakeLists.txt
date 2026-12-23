@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-project(allods-addon-manager VERSION 0.9.0 LANGUAGES CXX)
+project(allods-addon-manager VERSION 0.9.1 LANGUAGES CXX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Nothing here is a C++ module. Without this CMake scans every non-Qt target for
@@ -227,6 +227,7 @@ qt_add_library(aam_ui STATIC
     src/ui/CatalogService.cpp
     src/ui/InstallCoordinator.cpp
     src/ui/AddonController.cpp
+    src/ui/AddonEncoding.cpp
     src/ui/InstalledRows.cpp
     src/ui/BranchDialog.cpp
     src/ui/SettingsDialog.cpp

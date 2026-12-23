@@ -23,6 +23,7 @@
 #include <QtTest>
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <optional>
 #include <stop_token>
@@ -383,6 +384,7 @@ void TstProviders::githubDiscoveryAndDiskCache()
     reopened.configure({u"Author"_s}, tmp.path());
     QVERIFY(QCoro::waitFor(reopened.refresh({})).isEmpty());
     QCOMPARE(reopened.catalog(u"topic"_s).size(), 1);
+    QCOMPARE(reopened.catalog(u"topic"_s).front().versionOrigin, VersionOrigin::Current);
     const auto topic = reopened.parseRef(u"Author/Topic"_s);
     QVERIFY(topic);
     const auto latest = QCoro::waitFor(reopened.fetchLatest(*topic));
@@ -401,6 +403,7 @@ void TstProviders::githubDiscoveryAndDiskCache()
     QCOMPARE(limited.first().httpStatus, 403);
     QVERIFY(limited.first().retryAt.has_value());
     QCOMPARE(reopened.catalog().size(), 6);
+    QCOMPARE(reopened.catalog().front().versionOrigin, VersionOrigin::StaleCache);
     QVERIFY(!QCoro::waitFor(reopened.fetchLatest(*topic)));
     QCOMPARE(http.requested.size(), 11);
 }
@@ -426,6 +429,15 @@ void TstProviders::githubConcurrentChecksShareRequests()
     QVERIFY(drainChecks(tasks));
     QCOMPARE(http.peakProbes(), 4);
     QCOMPARE(http.requested.size(), 6);
+
+    // All addons in a bundle share one manual refresh even on a warm cache.
+    const auto since = std::chrono::steady_clock::now();
+    std::vector<Check> manual;
+    manual.push_back(gh.fetchLatestSince(refs.first(), {}, since));
+    manual.push_back(gh.fetchLatestSince(refs.first(), {}, since));
+    QVERIFY(drainChecks(manual));
+    QVERIFY(QCoro::waitFor(gh.fetchLatestSince(refs.first(), {}, since)));
+    QCOMPARE(http.requested.size(), 7);
 }
 
 void TstProviders::githubReserveAndCancel()

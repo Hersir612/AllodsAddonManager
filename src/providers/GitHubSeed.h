@@ -17,9 +17,9 @@ struct SeedPackage {
 };
 
 inline constexpr auto kGitHubSeed = std::to_array<SeedPackage>({
-    {.owner = u"Hersir612", .repo = u"ModernBossMod", .version = u"v0.9.1", .file = u"ModernBossMod-0.9.1-utf8.zip", .prerelease = false},
-    {.owner = u"Hersir612", .repo = u"ModernDamageMeter", .version = u"v0.16.5", .file = u"ModernDamageMeter-0.16.5-utf8.zip", .prerelease = false},
-    {.owner = u"Hersir612", .repo = u"ModernScrollingBattleText", .version = u"v0.7.1", .file = u"ModernScrollingBattleText-0.7.1-utf8.zip", .prerelease = false},
+    {.owner = u"Hersir612", .repo = u"ModernBossMod", .version = u"v0.9.2", .file = u"ModernBossMod-0.9.2-utf8.zip", .prerelease = false},
+    {.owner = u"Hersir612", .repo = u"ModernDamageMeter", .version = u"v0.16.7", .file = u"ModernDamageMeter-0.16.7-utf8.zip", .prerelease = false},
+    {.owner = u"Hersir612", .repo = u"ModernScrollingBattleText", .version = u"v0.7.2", .file = u"ModernScrollingBattleText-0.7.2-utf8.zip", .prerelease = false},
     {.owner = u"Hersir612", .repo = u"ModernUI", .version = u"v3.22.1", .file = u"ModernUI-3.22.1.zip", .prerelease = false},
     {.owner = u"OLDodin", .repo = u"AstralTargeter", .version = u"1.16", .file = u"AstralTargeter.pak", .prerelease = false},
     {.owner = u"OLDodin", .repo = u"BuffEncyclopedia", .version = u"1.9.4", .file = u"BuffEncyclopedia.pak", .prerelease = false},

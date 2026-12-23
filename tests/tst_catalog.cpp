@@ -15,6 +15,7 @@
 #include "FakeHttpClient.h"
 #include "TestZip.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
@@ -26,6 +27,7 @@
 #include <QCoro/QCoroTimer>
 
 #include <memory>
+#include <utility>
 
 using namespace aam;
 using namespace Qt::StringLiterals;
@@ -87,6 +89,12 @@ private slots:
     void sameAddonFromSeveralSourcesIsOneRow();
     void installedAddonsAreMarked();
     void seedAndSettingsPersist();
+    void manualCheckRefreshesCatalog();
+    void lateSearchKeepsCheckedRelease();
+    void checkedReleaseUpdatesWholeBundle();
+    void checkedReleaseKeepsCatalogMetadata();
+    void cancelledSearchKeepsReplacementNotice();
+    void versionOriginsFollowSource();
     void githubPriorityAndAlloderDetails();
     void globalSearchScopedAndFiltered();
     void manualInstallAmbiguity();
@@ -206,8 +214,12 @@ void TstCatalog::supersededSearchDoesNotReplaceTheNewerOne()
 namespace {
 class DeferredHttpClient : public FakeHttpClient {
 public:
+    explicit DeferredHttpClient(QString deferredPart = {}) : m_deferredPart(std::move(deferredPart)) {}
+
     QCoro::Task<Result<HttpResponse>> get(HttpRequest req, std::stop_token token) override
     {
+        if (!req.url.toString().contains(m_deferredPart))
+            co_return co_await FakeHttpClient::get(std::move(req), token);
         QTimer timer;
         timer.setSingleShot(true);
         timer.start(0);
@@ -219,6 +231,7 @@ public:
     [[nodiscard]] bool finished() const { return m_finished; }
 
 private:
+    QString m_deferredPart;
     bool m_finished = false;
 };
 } // namespace
@@ -313,6 +326,224 @@ void TstCatalog::installedAddonsAreMarked()
     QCOMPARE(reinstall.first().sources.size(), 2);
 }
 
+void TstCatalog::manualCheckRefreshesCatalog()
+{
+    Fixture f;
+    Database db;
+    QVERIFY(db.open(u":memory:"_s));
+    auto &gh = f.registry.github();
+    gh.configure({u"Author"_s}, f.cache.path());
+    f.serveCatalog(R"({"id":1,"title":"Meter","version":"v5"})");
+    f.http.on(u"/users/"_s, 200, R"([{"name":"Meter","language":"Lua"}])");
+    f.http.on(u"/releases?"_s, 200, R"([{"tag_name":"v1","assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])");
+    const auto ref = gh.parseRef(u"Author/Meter"_s);
+    QVERIFY(ref);
+    AddonRow row;
+    row.name = u"Meter"_s;
+    row.managed = true;
+    row.installedVersion = u"v1"_s;
+    row.sources.add({.ref = *ref, .version = {}});
+    f.installed.setRows({row});
+    InstallCoordinator installer(f.http, db, f.registry, &f.installed, &f.busy,
+                                 [] { return QString(); }, [] { return TextEncoding::Cp1251; });
+    connect(&installer, &InstallCoordinator::releaseChecked, &f.service, &CatalogService::releaseChecked);
+    f.service.loadCatalog({});
+    auto *model = f.service.model();
+    QCOMPARE(model->rowCount(), 1);
+    QCOMPARE(model->rowAt(0)->latestVersion, u"v1"_s);
+    QCOMPARE(model->rowAt(0)->sources.size(), 2);
+    f.http.rules.last().response.body = R"([{"tag_name":"v2","assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])";
+    installer.checkForUpdates({}, InstallCoordinator::Check::Background);
+    QCOMPARE(f.installed.rowAt(0)->latestVersion, u"v1"_s);
+    QCOMPARE(f.http.requested.filter(u"/releases?"_s).size(), 1);
+    installer.checkForUpdates({});
+    QCOMPARE(f.http.requested.filter(u"/releases?"_s).size(), 2);
+    QCOMPARE(f.installed.rowAt(0)->latestVersion, u"v2"_s);
+    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
+    QVERIFY(model->rowAt(0)->hasUpdate);
+    f.service.syncInstalled();
+    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
+
+    const auto source = model->index(0, col(TableColumn::Source));
+    QVERIFY(model->setData(source, 1, AddonTableModel::ActiveSourceRole));
+    QCOMPARE(model->rowAt(0)->source().type, SourceType::Alloder);
+    f.http.rules.last().response.body = R"([{"tag_name":"v3","assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])";
+    installer.checkForUpdates({});
+    QCOMPARE(model->rowAt(0)->source().type, SourceType::Alloder);
+    QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v3"_s);
+    f.http.failOn(u"/releases?"_s);
+    installer.checkForUpdates({});
+    QCOMPARE(f.installed.rowAt(0)->phase, RowPhase::CheckError);
+    QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v3"_s);
+    const auto cached = gh.catalog();
+    QCOMPARE(cached.size(), 1);
+    QCOMPARE(cached.front().latestVersion, u"v3"_s);
+}
+
+void TstCatalog::lateSearchKeepsCheckedRelease()
+{
+    Database db;
+    QVERIFY(db.open(u":memory:"_s));
+    const auto global = u"search/repositories"_s;
+    DeferredHttpClient http(global);
+    http.on(global, 200, R"({"items":[]})");
+    http.on(u"/addons?"_s, 200, R"({"data":[],"pagination":{"page":1,"pageSize":100,"pageCount":1}})");
+    http.on(u"/users/"_s, 200, R"([{"name":"Meter","language":"Lua"}])");
+    http.on(u"/releases?"_s, 200, R"([{"tag_name":"v1","assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])");
+    TokenStore tokens(TokenStore::Backing::Memory);
+    ProviderRegistry registry(http, tokens);
+    auto &gh = registry.github();
+    gh.configure({u"Author"_s}, {});
+    QVERIFY(QCoro::waitFor(gh.refresh({})).empty());
+    const auto ref = gh.parseRef(u"Author/Meter"_s);
+    QVERIFY(ref);
+    AddonRow row;
+    row.name = u"Meter"_s;
+    row.managed = true;
+    row.installedVersion = u"v1"_s;
+    row.sources.add({.ref = *ref, .version = u"v1"_s});
+    AddonTableModel installed;
+    installed.setRows({row});
+    BusyTracker busy;
+    CatalogService service(registry, http, &installed, &busy, {});
+    InstallCoordinator installer(http, db, registry, &installed, &busy,
+                                 [] { return QString(); }, [] { return TextEncoding::Cp1251; });
+    connect(&installer, &InstallCoordinator::releaseChecked, &service, &CatalogService::releaseChecked);
+    // Only the global search is suspended. The snapshot of the author's
+    // releases has already been taken when the manual check starts.
+    service.loadCatalog(row.name);
+    const auto *model = service.model();
+    QVERIFY(busy.isBusy());
+    QCOMPARE(model->rowCount(), 1);
+    QCOMPARE(model->rowAt(0)->latestVersion, u"v1"_s);
+    http.rules.last().response.body = R"([{"tag_name":"v2","published_at":"2026-03-04T12:00:00Z",
+        "assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])";
+    installer.checkForUpdates({});
+    const auto published = QDateTime::fromString(u"2026-03-04T12:00:00Z"_s, Qt::ISODate);
+    QVERIFY(!http.finished());
+    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
+    QCOMPARE(model->rowAt(0)->updatedAt, published);
+    QTRY_VERIFY(!busy.isBusy());
+    QVERIFY(http.finished());
+    QCOMPARE(model->rowCount(), 1);
+    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
+    QCOMPARE(model->rowAt(0)->updatedAt, published);
+    QVERIFY(model->rowAt(0)->hasUpdate);
+    service.syncInstalled();
+    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
+}
+
+void TstCatalog::checkedReleaseUpdatesWholeBundle()
+{
+    Fixture f;
+    f.registry.github().configure({}, {});
+    const auto ref = f.registry.github().parseRef(u"Author/Bundle"_s);
+    QVERIFY(ref);
+    AddonRow first;
+    first.name = u"Meter"_s;
+    first.managed = true;
+    first.installedVersion = u"v1"_s;
+    first.sources.add({.ref = *ref, .version = u"v1"_s});
+    auto second = first;
+    second.name = u"Companion"_s;
+    f.installed.setRows({first, second});
+    f.serveCatalog(R"({"id":1,"title":"Meter","version":"v5","updatedAt":"2026-02-03T00:00:00Z"},
+                      {"id":2,"title":"Companion","version":"v6","updatedAt":"2026-02-03T00:00:00Z"})");
+    f.service.loadCatalog({});
+    const auto *model = f.service.model();
+    QCOMPARE(model->rowCount(), 2);
+    f.service.releaseChecked({.ref = *ref, .version = u"v2"_s},
+                             QDateTime::fromString(u"2026-03-04T12:00:00Z"_s, Qt::ISODate));
+    for (const auto &row : model->rows()) {
+        QCOMPARE(row.source(), *ref);
+        QCOMPARE(row.latestVersion, u"v2"_s);
+        QCOMPARE(row.phase, RowPhase::UpdateAvailable);
+        QVERIFY(row.hasUpdate);
+        // Alloder supplies the description and date for these two entries.
+        QCOMPARE(row.updatedAt, QDateTime::fromString(u"2026-02-03T00:00:00Z"_s, Qt::ISODate));
+    }
+}
+
+void TstCatalog::checkedReleaseKeepsCatalogMetadata()
+{
+    Fixture f;
+    auto &gh = f.registry.github();
+    gh.configure({u"Author"_s}, f.cache.path());
+    f.serveCatalog({});
+    f.http.on(u"/users/"_s, 200, R"([{"name":"Meter","language":"Lua"}])");
+    f.http.on(u"/releases?"_s, 200, R"([{"tag_name":"v1","published_at":"2026-01-01T00:00:00Z",
+        "assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])");
+    SourceRef tracked;
+    tracked.type = SourceType::Alloder;
+    tracked.addonId = u"1"_s;
+    AddonRow row;
+    row.name = u"Meter"_s;
+    row.managed = true;
+    row.installedVersion = u"v1"_s;
+    row.sources.add({.ref = tracked, .version = u"v1"_s});
+    f.installed.setRows({row});
+    f.service.loadCatalog({});
+    const auto *model = f.service.model();
+    QCOMPARE(model->rowCount(), 1);
+    QCOMPARE(model->rowAt(0)->source(), tracked);
+    // The Alloder entry came from the installation record, not from Browse.
+    const auto published = QDateTime::fromString(u"2026-02-01T00:00:00Z"_s, Qt::ISODate);
+    f.service.releaseChecked({.ref = tracked, .version = u"v2"_s}, published);
+    QCOMPARE(model->rowAt(0)->updatedAt, QDateTime::fromString(u"2026-01-01T00:00:00Z"_s, Qt::ISODate));
+    const auto ref = gh.parseRef(u"author/meter"_s);
+    QVERIFY(ref);
+    f.service.releaseChecked({.ref = *ref, .version = u"v3"_s}, published);
+    QCOMPARE(model->rowAt(0)->updatedAt, published);
+    QCOMPARE(model->rowAt(0)->source(), tracked);
+    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
+    QCOMPARE(model->rowAt(0)->sources.size(), 2);
+    QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v3"_s);
+    f.service.syncInstalled();
+    QCOMPARE(model->rowAt(0)->updatedAt, published);
+    QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v3"_s);
+}
+
+void TstCatalog::cancelledSearchKeepsReplacementNotice()
+{
+    DeferredHttpClient http;
+    TokenStore tokens(TokenStore::Backing::Memory);
+    ProviderRegistry registry(http, tokens);
+    registry.github().configure({}, {});
+    AddonTableModel installed;
+    BusyTracker busy;
+    CatalogService service(registry, http, &installed, &busy, {});
+    const QSignalSpy notices(&service, &CatalogService::catalogNotice);
+    service.loadCatalog(u"first"_s);
+    QVERIFY(busy.isBusy());
+    connect(service.model(), &QAbstractItemModel::modelReset, &service,
+            [&service] { service.loadCatalog(u"second"_s); }, Qt::SingleShotConnection);
+    service.cancel();
+    QVERIFY(notices.size() >= 2);
+    QVERIFY(!notices.last().first().toString().isEmpty());
+    QTRY_VERIFY(!busy.isBusy());
+}
+
+void TstCatalog::versionOriginsFollowSource()
+{
+    auto builtIn = offer(u"Meter"_s, SourceType::GitHub, u"v1"_s);
+    builtIn.versionOrigin = VersionOrigin::BuiltIn;
+    builtIn.sourceRef.owner = u"One"_s;
+    builtIn.sourceRef.repo = u"Meter"_s;
+    auto stale = builtIn;
+    stale.sourceRef.owner = u"Two"_s;
+    stale.versionOrigin = VersionOrigin::StaleCache;
+    stale.prerelease = true;
+    AddonTableModel model;
+    model.setRows(buildCatalogRows({builtIn, stale}, {}, {u"One"_s, u"Two"_s}));
+    QCOMPARE(model.rowCount(), 1);
+    const auto index = model.index(0, col(TableColumn::Available));
+    QCOMPARE(index.data().toString(), u"v1 (built-in)"_s);
+    QVERIFY(index.data(AddonTableModel::SourceNamesRole).toStringList().last().contains(u"stale cache"));
+    QVERIFY(model.setData(index, 1, AddonTableModel::ActiveSourceRole));
+    QCOMPARE(index.data().toString(), u"v1 (pre-release) (stale cache)"_s);
+    QCOMPARE(model.rowAt(0)->latestVersion, u"v1"_s);
+}
+
 void TstCatalog::seedAndSettingsPersist()
 {
     QTemporaryDir tmp;
@@ -327,6 +558,8 @@ void TstCatalog::seedAndSettingsPersist()
         auto &gh = f.registry.github();
         gh.configure(settings.authors, {});
         QCOMPARE(gh.catalog().size(), 31);
+        for (const auto &info : gh.catalog())
+            QCOMPARE(info.versionOrigin, VersionOrigin::BuiltIn);
         QCOMPARE(gh.catalog(u"WidgetTree"_s).size(), 0);
         QCOMPARE(gh.catalog(u"LibAce"_s).size(), 0);
         const auto bestAutoAccept = gh.catalog(u"BestAutoAccept"_s);
@@ -378,7 +611,7 @@ void TstCatalog::githubPriorityAndAlloderDetails()
     const auto src = f.service.model()->index(0, col(TableColumn::Source));
     const auto labels = src.data(AddonTableModel::SourceNamesRole).toStringList();
     QCOMPARE(labels.size(), 2);
-    QCOMPARE(labels.first(), u"GitHub · OLDodin/UniverseMeter · 3.1"_s);
+    QCOMPARE(labels.first(), u"GitHub · OLDodin/UniverseMeter · 3.1 (built-in)"_s);
     const QSignalSpy ready(&f.service, &CatalogService::catalogDetailsReady);
     f.service.fetchCatalogDetails(0);
     QCOMPARE(ready.size(), 1);
