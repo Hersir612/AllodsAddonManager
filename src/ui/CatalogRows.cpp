@@ -33,6 +33,47 @@ namespace {
     return r;
 }
 
+using InstalledIndex = QHash<QString, const AddonRow *>;
+
+struct InstalledAddons {
+    InstalledIndex tracked;
+    InstalledIndex manual;
+};
+
+[[nodiscard]] InstalledAddons indexInstalled(const QList<AddonRow> &installed)
+{
+    InstalledAddons index;
+    for (const AddonRow &have : installed) {
+        if (have.managed || have.ambiguous) {
+            index.tracked.insert(AddonMatch::normalizeName(have.name), &have);
+            continue;
+        }
+        // Only unique manual installations with a version and author can
+        // identify themselves before the first update check.
+        if (have.missing || have.author.isEmpty() || have.installedVersion.isEmpty()
+            || (!have.sources.isEmpty() && !have.sources.active()))
+            continue;
+        const QString key = have.name.toCaseFolded();
+        index.manual.insert(key, index.manual.contains(key) ? nullptr : &have);
+    }
+    return index;
+}
+
+[[nodiscard]] const AddonRow *matchManualInstall(const InstalledIndex &manual, const RowSource *source,
+                                                 const QStringList &authors)
+{
+    if (!source || source->ref.type != SourceType::GitHub)
+        return nullptr;
+    const auto &active = source->ref;
+    const auto *candidate = manual.value(active.repo.toCaseFolded());
+    if (!candidate || candidate->author.compare(active.owner, Qt::CaseInsensitive) != 0
+        || !authors.contains(active.owner, Qt::CaseInsensitive))
+        return nullptr;
+    if (!candidate->sources.isEmpty() && !sameCatalogSource(candidate->source(), active))
+        return nullptr;
+    return candidate;
+}
+
 void bindInstalledSource(AddonRow &row, const AddonRow &installed)
 {
     if (!installed.missing) {
@@ -43,7 +84,7 @@ void bindInstalledSource(AddonRow &row, const AddonRow &installed)
     }
     // Reinstall honours the recorded source even if its namespace is
     // no longer browsed. Switching to another offer is an explicit choice.
-    if (installed.sources.isEmpty())
+    if (!installed.managed || installed.sources.isEmpty())
         return;
     const auto &tracked = installed.sources.all().constFirst();
     if (!row.sources.contains(tracked.ref))
@@ -56,11 +97,7 @@ void bindInstalledSource(AddonRow &row, const AddonRow &installed)
 QList<AddonRow> buildCatalogRows(const std::vector<AddonInfo> &offers, const QList<AddonRow> &installed,
                                    const QStringList &authors)
 {
-    QHash<QString, const AddonRow *> installedByName;
-    for (const AddonRow &have : installed)
-        if (have.managed || have.ambiguous)
-            installedByName.insert(AddonMatch::normalizeName(have.name), &have);
-
+    const auto index = indexInstalled(installed);
     QList<AddonRow> rows;
     for (const auto &group : groupOffers(offers, authors)) {
         const auto alloder = std::ranges::find_if(group.sources, [](const auto &info) {
@@ -75,8 +112,10 @@ QList<AddonRow> buildCatalogRows(const std::vector<AddonInfo> &offers, const QLi
             if (row.description.isEmpty())
                 row.description = info.description;
             if (!installedRow)
-                installedRow = installedByName.value(AddonMatch::normalizeName(info.name));
+                installedRow = index.tracked.value(AddonMatch::normalizeName(info.name));
         }
+        if (!installedRow)
+            installedRow = matchManualInstall(index.manual, row.sources.active(), authors);
         if (installedRow && installedRow->ambiguous)
             row.ambiguous = true;
         else if (installedRow)

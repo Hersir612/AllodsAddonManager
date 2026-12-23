@@ -43,7 +43,7 @@ private slots:
         // 3) Universe: empty <version>, version lives in UTF-16LE name.txt with a BOM
         QByteArray nameTxt;
         nameTxt.append('\xff').append('\xfe'); // UTF-16LE BOM
-        for (QChar c : QStringLiteral("Universe v.3.4.8")) {
+        for (QChar c : QStringLiteral("Universe v.3.4.11")) {
             const unsigned unit = c.unicode();
             nameTxt.append(static_cast<char>(unit & 0xffU));
             nameTxt.append(static_cast<char>(unit >> 8U));
@@ -57,7 +57,7 @@ private slots:
 
         QCOMPARE(versionByName.value(u"Plain"_s), QStringLiteral("1.4.0"));
         QCOMPARE(versionByName.value(u"Rev"_s), QStringLiteral("57"));
-        QCOMPARE(versionByName.value(u"Universe"_s), QStringLiteral("3.4.8"));
+        QCOMPARE(versionByName.value(u"Universe"_s), QStringLiteral("3.4.11"));
     }
 };
 

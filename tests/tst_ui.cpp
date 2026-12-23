@@ -1233,7 +1233,15 @@ void TstUi::catalogSettingsAndMirrorConsent()
         auto *picker = dialog.findChild<QCheckBox *>(u"gitlabBranchPicker"_s);
         QVERIFY(picker);
         QVERIFY(!picker->isChecked());
+        auto *ns = dialog.findChild<QLineEdit *>(u"gitlabBrowseNamespace"_s);
+        auto *hint = dialog.findChild<QLabel *>(u"gitlabNamespaceHint"_s);
+        QVERIFY(ns && hint);
+        ns->clear();
+        QVERIFY(hint->isHidden());
         picker->setChecked(true);
+        QVERIFY(!hint->isHidden());
+        ns->setText(u"team"_s);
+        QVERIFY(hint->isHidden());
         auto *list = dialog.findChild<QListWidget *>();
         QVERIFY(list);
         QCOMPARE(list->count(), 4);
@@ -1270,6 +1278,32 @@ void TstUi::catalogSettingsAndMirrorConsent()
     }
     AddonController reopened;
     QVERIFY(reopened.catalogSettings().branchPicker);
+    QCOMPARE(reopened.catalogSettings().nameSpace, u"team"_s);
+    {
+        AddonPage catalog(AddonPage::Kind::Catalog, &reopened, nullptr);
+        AddonRow modern;
+        modern.catalog = true;
+        modern.name = old.name;
+        SourceRef gh;
+        gh.type = SourceType::GitHub;
+        gh.owner = u"Hersir612"_s;
+        gh.repo = old.name;
+        modern.sources.add({.ref = gh, .version = u"3.22.1"_s});
+        modern.sources.add({.ref = old.sourceRef, .version = u"3.22.1"_s});
+        AddonRow other;
+        other.catalog = true;
+        other.name = u"Other"_s;
+        gh.repo = other.name;
+        other.sources.add({.ref = gh, .version = u"1.0"_s});
+        reopened.browseModel()->setRows({modern, other});
+        auto *filter = catalog.findChild<QComboBox *>(u"sourceFilter"_s);
+        QVERIFY(filter);
+        QCOMPARE(catalog.proxy()->rowCount(), 2);
+        filter->setCurrentIndex(filter->findData(std::to_underlying(SourceType::GitLab)));
+        QCOMPARE(catalog.proxy()->rowCount(), 1);
+        QCOMPARE(catalog.proxy()->index(0, 0).data(AddonTableModel::NameRole).toString(), old.name);
+        QCOMPARE(reopened.browseModel()->rowAt(0)->source().type, SourceType::GitHub);
+    }
     {
         const bool current = UpdateChecker::autoUpdateEnabled();
         SettingsDialog settings(&reopened);

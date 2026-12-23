@@ -313,6 +313,29 @@ void TstCatalog::installedAddonsAreMarked()
     QCOMPARE(rows.at(1).phase, RowPhase::NotInstalled); // on disk but not ours to manage
     QCOMPARE(rows.at(2).phase, RowPhase::NotInstalled); // tracked, but its folder is gone
 
+    AddonRow universe;
+    universe.name = u"Universe"_s;
+    universe.author = u"OLDodin"_s;
+    universe.installedVersion = u"3.4.11"_s;
+    auto latest = offer(universe.name, SourceType::GitHub, u"3.4.12"_s);
+    latest.sourceRef.owner = latest.author = universe.author;
+    latest.sourceRef.repo = universe.name;
+    const auto match = buildCatalogRows({latest}, {universe}, {universe.author});
+    QCOMPARE(match.first().installedVersion, universe.installedVersion);
+    QCOMPARE(match.first().phase, RowPhase::UpdateAvailable);
+    QVERIFY(!match.first().managed);
+    const auto duplicate = buildCatalogRows({latest}, {universe, universe}, {universe.author});
+    QCOMPARE(duplicate.first().phase, RowPhase::NotInstalled);
+    const auto global = buildCatalogRows({latest}, {universe}, {});
+    QCOMPARE(global.first().phase, RowPhase::NotInstalled);
+    auto translated = offer(u"Интерфейс"_s, SourceType::Alloder, u"3.4.10"_s);
+    translated.fileName = u"Universe.pak"_s;
+    const auto grouped = buildCatalogRows({translated, latest}, {universe}, {universe.author});
+    QCOMPARE(grouped.size(), 1);
+    QCOMPARE(grouped.first().installedVersion, universe.installedVersion);
+    universe.author = u"Other"_s;
+    QCOMPARE(buildCatalogRows({latest}, {universe}, {latest.author}).first().phase, RowPhase::NotInstalled);
+
     SourceRef old;
     old.type = SourceType::GitLab;
     old.host = u"gitlab.timurlyashev.su"_s;

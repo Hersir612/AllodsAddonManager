@@ -14,6 +14,8 @@
 #include <QSet>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 namespace aam {
 namespace {
 enum class Filter { All, Updates, Issues, Local, Installed, Available };
@@ -40,8 +42,20 @@ protected:
         const int source = i.data(M::SourceTypeRole).toInt();
         const bool conflict = i.data(M::AmbiguousRole).toBool();
         const bool update = !conflict && i.data(M::HasUpdateRole).toBool();
-        if ((m_source >= 0 && m_source != source) || (m_kind == AddonPage::Kind::Updates && !update))
+        if (m_kind == AddonPage::Kind::Updates && !update)
             return false;
+        if (m_source >= 0 && m_source != source) {
+            // A catalog entry can offer both GitHub and GitLab. Filtering
+            // should reveal the alternative without switching the source.
+            if (m_kind != AddonPage::Kind::Catalog)
+                return false;
+            const auto *model = qobject_cast<const AddonTableModel *>(sourceModel());
+            const auto *entry = model ? model->rowAt(row) : nullptr;
+            if (!entry || std::ranges::none_of(entry->sources.all(), [this](const RowSource &item) {
+                    return std::to_underlying(item.ref.type) == m_source;
+                }))
+                return false;
+        }
         if (m_kind != AddonPage::Kind::Catalog && !m_query.isEmpty()
             && !i.data(M::NameRole).toString().contains(m_query, Qt::CaseInsensitive)
             && !i.data(M::AuthorRole).toString().contains(m_query, Qt::CaseInsensitive))
@@ -85,6 +99,7 @@ AddonPage::AddonPage(Kind kind, AddonController *controller, QWidget *parent)
     m_search->setClearButtonEnabled(true);
     m_search->setMinimumWidth(84);
     m_search->setPlaceholderText(catalog ? tr("Search catalog") : tr("Name or author"));
+    m_source->setObjectName(QStringLiteral("sourceFilter"));
     m_source->addItem(tr("All sources"), -1);
     for (const auto type : {SourceType::GitHub, SourceType::GitLab, SourceType::Alloder})
         m_source->addItem(sourceTypeName(type), std::to_underlying(type));

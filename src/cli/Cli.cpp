@@ -69,8 +69,7 @@ void printFileRecovery(QTextStream &out, const Error &error)
 }
 
 // Headless dev command: `allods-addon-manager --scan <addonsRoot>`.
-// Exercises the offline core (scanner -> parser -> DB round-trip -> path
-// detection) without a display. Handy for verification and scripting.
+// Report on-disk installations, including those without a tracked source.
 ExitCode runScan(const QString &dir)
 {
     QTextStream out(stdout);
@@ -86,22 +85,6 @@ ExitCode runScan(const QString &dir)
             << "  v" << (a.manifestVersion.isEmpty() ? QStringLiteral("?") : a.manifestVersion)
             << "  by " << (a.author.isEmpty() ? QStringLiteral("?") : a.author)
             << "  [" << a.folderName << "]\n";
-    }
-
-    // Database round-trip.
-    aam::Database db;
-    const QTemporaryDir scratch;
-    const QString tmp = scratch.filePath(QStringLiteral("scan.sqlite"));
-    if (const auto opened = db.open(tmp)) {
-        qsizetype failed = 0;
-        for (auto a : addons) {
-            a.trackedVersion = a.manifestVersion;
-            if (!db.upsert(a))
-                ++failed;
-        }
-        out << "DB round-trip: stored " << db.all().size() << " row(s), " << failed << " failed\n";
-    } else {
-        out << "DB open FAILED: " << opened.error().message << "\n";
     }
 
     const auto candidates = aam::PathDetector::detectCandidates();

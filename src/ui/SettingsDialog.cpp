@@ -200,6 +200,7 @@ QWidget *SettingsDialog::buildSourcesPage()
     });
 
     m_gitlabNamespace = new QLineEdit(config.nameSpace, this);
+    m_gitlabNamespace->setObjectName(QStringLiteral("gitlabBrowseNamespace"));
     m_gitlabNamespace->setPlaceholderText(tr("user/group whose addon repos to list in Browse"));
     sources->addRow(tr("GitLab browse namespace:"), m_gitlabNamespace);
     m_branchPicker = new QCheckBox(tr("Allow installation from GitLab branches"), sourcesPage);
@@ -207,6 +208,16 @@ QWidget *SettingsDialog::buildSourcesPage()
     m_branchPicker->setChecked(config.branchPicker);
     m_branchPicker->setToolTip(tr("Choose a branch per addon. Turning this off keeps installed branches tracking updates."));
     sources->addRow(QString(), m_branchPicker);
+    auto *hint = new QLabel(tr("GitLab browsing is off. Enter a user or group above (for example, team) to list projects. You can also add a project by URL and choose its branch."), sourcesPage);
+    hint->setObjectName(QStringLiteral("gitlabNamespaceHint"));
+    hint->setWordWrap(true);
+    sources->addRow(hint);
+    const auto refreshHint = [this, hint] {
+        hint->setVisible(m_branchPicker->isChecked() && m_gitlabNamespace->text().trimmed().isEmpty());
+    };
+    connect(m_branchPicker, &QCheckBox::toggled, hint, refreshHint);
+    connect(m_gitlabNamespace, &QLineEdit::textChanged, hint, refreshHint);
+    refreshHint();
     return sourcesPage;
 }
 

@@ -215,6 +215,8 @@ The GUI and `--browse` use the same SQLite settings. For new installs, authors t
 followed by your GitLab namespace, alloder.ru and global GitHub results. Leave the GitLab namespace blank
 to disable browsing that server. You can re-enable a previous namespace explicitly.
 GitLab links, branch archives and the manager's self-update feed still work independently.
+The catalog source filter includes all offers for a project. Filtering for GitLab keeps the
+selected download source. To use a GitLab branch, choose GitLab in the Source column.
 
 Browse starts with a built-in index of 31 packages and refreshes it in the background. GitHub discovery
 checks public, non-archived, non-fork Lua repositories and projects tagged `allods-addon`. A release needs
@@ -230,6 +232,8 @@ GitHub API calls run at most four at a time. Discovery leaves six requests for d
 When the quota runs low, the catalog keeps the saved data and reports a local retry time.
 A GitHub token is optional.
 
+The catalog shows manually installed addons with a known version when the manifest name and
+author match a repository and owner from your GitHub author list. This leaves tracking unchanged.
 **Check** compares manual installations with the selected authors and alloder.ru using the
 folder, technical name and manifest author. Ties require a choice in the Source column.
 **Switch to GitHub…** offers to move eligible GitLab installations of ModernUI, ModernBossMod,
@@ -302,7 +306,7 @@ The same binary exposes commands used during development and for scripting:
 
 ```sh
 # inspect / resolve
-allods-addon-manager --scan   "<addonsRoot>"                       # list installed (+ DB + path detection)
+allods-addon-manager --scan   "<addonsRoot>"                       # list installed and detect game paths
 allods-addon-manager --latest OLDodin/UniverseMeter                # GitHub
 allods-addon-manager --latest gitlab:gitlab.example.org/18     # GitLab (…/18@main:src/Foo for branch mode)
 allods-addon-manager --latest alloder:1                            # alloder.ru
@@ -419,6 +423,9 @@ cppcheck --project=build/linux-clang/compile_commands.json --file-filter="$PWD/s
 ```
 
 ## Status
+
+**v0.9.2** — Catalog filters include alternative sources. Settings explain how to enable GitLab
+browsing. The catalog recognizes manual installs that match a selected GitHub author and repository.
 
 **v0.9.1** — Manual checks refresh GitHub releases in the open catalog. AAM can detect the Windows
 code page on first launch and preserves the selected addon encoding across upgrades.

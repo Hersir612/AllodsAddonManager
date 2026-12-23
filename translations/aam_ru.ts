@@ -1167,6 +1167,10 @@ You can change this later in Settings.</source>
 <context>
     <name>aam::SettingsDialog</name>
     <message>
+        <source>GitLab browsing is off. Enter a user or group above (for example, team) to list projects. You can also add a project by URL and choose its branch.</source>
+        <translation>Поиск в GitLab выключен. Для показа проектов укажите выше пользователя или группу, например team. Можно также добавить проект по ссылке и выбрать ветку.</translation>
+    </message>
+    <message>
         <location filename="../src/ui/SettingsDialog.cpp" line="304"/>
         <source>Cancel</source>
         <translation>Отменить</translation>
