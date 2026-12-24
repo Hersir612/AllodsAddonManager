@@ -67,6 +67,25 @@ QString pakStem(const QString &fileName)
 std::vector<AddonInfo> candidates(const QString &name, const QString &folderName, const QString &author,
                                   const std::vector<AddonInfo> &catalog)
 {
+    return Index(catalog).candidates(name, folderName, author);
+}
+
+Index::Index(std::vector<AddonInfo> catalog) : m_catalog(std::move(catalog))
+{
+    for (std::size_t i = 0; i < m_catalog.size(); ++i) {
+        const auto &info = m_catalog.at(i);
+        const auto title = normalizeName(info.name);
+        const auto stem = normalizeName(pakStem(info.fileName));
+        if (title.size() >= 3)
+            m_positions.tryEmplace(title).iterator.value().append(i);
+        if (stem != title && stem.size() >= 3)
+            m_positions.tryEmplace(stem).iterator.value().append(i);
+    }
+}
+
+std::vector<AddonInfo> Index::candidates(const QString &name, const QString &folderName,
+                                         const QString &author) const
+{
     const QString fk = normalizeName(folderName);
     const QString nk = normalizeName(name);
     const QString ak = normalizeName(author);
@@ -76,7 +95,12 @@ std::vector<AddonInfo> candidates(const QString &name, const QString &folderName
 
     std::vector<AddonInfo> best;
     int bestScore = 0;
-    for (const AddonInfo &a : catalog) {
+    const auto folders = m_positions.value(fk);
+    const auto names = m_positions.value(nk);
+    QList<std::size_t> positions;
+    std::ranges::set_union(folders, names, std::back_inserter(positions));
+    for (const auto i : std::as_const(positions)) {
+        const auto &a = m_catalog.at(i);
         const QString tk = normalizeName(a.name);            // title (may be localized)
         const QString pk = normalizeName(pakStem(a.fileName)); // technical stem
 

@@ -6,23 +6,47 @@
 #include <QByteArray>
 #include <QString>
 
+#include <Qt>
+
 #include <expected>
 #include <functional>
+#include <optional>
 #include <utility>
 #include <vector>
 
 namespace aam::FsUtil {
 
-// Replace `target` with `staging` (both on the same volume). One pair of swapManyAtomic.
+inline constexpr Qt::CaseSensitivity kPathCaseSensitivity =
+#ifdef Q_OS_WIN
+    Qt::CaseInsensitive;
+#else
+    Qt::CaseSensitive;
+#endif
+
+[[nodiscard]] inline QString pathKey(const QString &name)
+{
+    return kPathCaseSensitivity == Qt::CaseInsensitive ? name.toCaseFolded() : name;
+}
+
+struct FileSwap {
+    std::optional<QString> staging; // nullopt removes the target
+    QString target;
+};
+
+// Replace `target` with `staging` (both on the same volume). One swap of swapManyAtomic.
 [[nodiscard]] Result<void> swapInPlace(const QString &staging, const QString &target);
 
-// Swap the {staging, target} pairs in order and run `finalize` before discarding
+// The journal receives every original location (empty for new folders) before
+// any target is changed. Symlink targets are refused before journaling.
+using Journal = std::function<Result<void>(const QList<Error::SavedOriginal> &)>;
+
+// Swap the FileSwap entries in order and run `finalize` before discarding
 // the originals. If a swap or finalize fails, undo the swaps in reverse order.
 // If an original cannot be restored, keep it in its generated scratch directory
 // and include its recovery path in the error.
 [[nodiscard]] Result<void>
-swapManyAtomic(const std::vector<std::pair<QString, QString>> &pairs,
-               const std::function<Result<void>()> &finalize = {});
+swapManyAtomic(const std::vector<FileSwap> &pairs,
+               const std::function<Result<void>()> &finalize = {}, const Journal &journal = {});
 
 // Replace `path` with `bytes` atomically: the bytes go to a temporary file in
 // the same directory that is renamed over `path` only once fully written and

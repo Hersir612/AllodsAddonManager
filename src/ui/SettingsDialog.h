@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "providers/Catalog.h"
+
 #include <QDialog>
+#include <optional>
 
 class QCheckBox;
 class QTabWidget;
@@ -26,6 +29,8 @@ public:
 private:
     // One tab each; the constructor only assembles them.
     QWidget *buildGeneralPage();
+    void addProfileControls(QFormLayout *layout);
+    void removeProfile();
     QWidget *buildSourcesPage();
     QWidget *buildCloudPage();
     QWidget *buildUpdatesPage();
@@ -35,13 +40,17 @@ private:
     void browseForBackupFolder();  // pick where backups are written
     void updateRemoteFields();     // show/hide cloud fields for the chosen provider
     [[nodiscard]] bool validFields();
+    [[nodiscard]] std::optional<bool> selectClient();
+    [[nodiscard]] std::optional<CatalogSettings::InvalidAuthors> authorPolicy(const CatalogSettings &config);
     void apply();
+    bool applyPreferences(const CatalogSettings &config, bool existingProfile, CatalogSettings::InvalidAuthors policy);
 
     AddonController *m_controller;
     QTabWidget *m_tabs = nullptr;
     QLabel *m_problem = nullptr;
     QFormLayout *m_cloud = nullptr;
     QComboBox *m_language = nullptr;
+    QLineEdit *m_profileName = nullptr;
     QLineEdit *m_path = nullptr;
     QLineEdit *m_backupPath = nullptr;
     QComboBox *m_remoteKind = nullptr;

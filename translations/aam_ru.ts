@@ -329,6 +329,18 @@ You can change this later in Settings.</source>
         <source>Loading catalog…</source>
         <translation>Загрузка каталога…</translation>
     </message>
+    <message>
+        <source>Game client</source>
+        <translation>Игровой клиент</translation>
+    </message>
+    <message>
+        <source>Manage profiles…</source>
+        <translation>Управление профилями…</translation>
+    </message>
+    <message>
+        <source>Recover interrupted operation</source>
+        <translation>Восстановление после прерванной операции</translation>
+    </message>
 </context>
 <context>
     <name>aam::ActivityDialog</name>
@@ -360,6 +372,10 @@ You can change this later in Settings.</source>
         <location filename="../src/ui/AddonController.cpp" line="249"/>
         <source>Unrecognized source</source>
         <translation>Неизвестный источник</translation>
+    </message>
+    <message>
+        <source>Wait for the file operation to finish.</source>
+        <translation>Дождитесь завершения операции с файлами.</translation>
     </message>
 </context>
 <context>
@@ -741,6 +757,10 @@ You can change this later in Settings.</source>
         <location filename="../src/ui/BackupCoordinator.cpp" line="380"/>
         <source>Download failed: %1</source>
         <translation>Не удалось загрузить: %1</translation>
+    </message>
+    <message>
+        <source>Another file operation is running</source>
+        <translation>Уже выполняется операция с файлами</translation>
     </message>
 </context>
 <context>
@@ -1574,6 +1594,46 @@ Replace the saved GitHub author list with the list shown in Sources?</source>
         <location filename="../src/ui/SettingsDialog.cpp" line="477"/>
         <source>The language change takes effect after a restart. Restart now?</source>
         <translation>Смена языка применится после перезапуска. Перезапустить сейчас?</translation>
+    </message>
+    <message>
+        <source>Add profile…</source>
+        <translation>Добавить профиль…</translation>
+    </message>
+    <message>
+        <source>Remove profile…</source>
+        <translation>Удалить профиль…</translation>
+    </message>
+    <message>
+        <source>Client name:</source>
+        <translation>Название клиента:</translation>
+    </message>
+    <message>
+        <source>Link an unassigned installation…</source>
+        <translation>Привязать установку без профиля…</translation>
+    </message>
+    <message>
+        <source>Link to current client</source>
+        <translation>Привязка к текущему клиенту</translation>
+    </message>
+    <message>
+        <source>Addon:</source>
+        <translation>Аддон:</translation>
+    </message>
+    <message>
+        <source>Folder in %1</source>
+        <translation>Имя папки в %1</translation>
+    </message>
+    <message>
+        <source>Switch to a different profile before removing this one.</source>
+        <translation>Перед удалением этого профиля переключитесь на другой.</translation>
+    </message>
+    <message>
+        <source>Inactive client:</source>
+        <translation>Неактивный клиент:</translation>
+    </message>
+    <message>
+        <source>Delete the records for %1 now? Game files and backups will be kept.</source>
+        <translation>Удалить записи для %1 сейчас? Файлы игры и резервные копии сохранятся.</translation>
     </message>
 </context>
 </TS>

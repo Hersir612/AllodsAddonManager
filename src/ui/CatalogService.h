@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "application/OperationManager.h"
+
 #include "providers/Catalog.h"
 #include "core/FsUtil.h"
 #include "core/Http.h"
@@ -22,7 +24,7 @@ namespace aam {
 
 class ProviderRegistry;
 class IHttpClient;
-class BusyTracker;
+
 
 // Owns the Browse catalog concern, extracted from AddonController: the catalog
 // model, the merged multi-source search, and the on-demand detail fetch
@@ -34,7 +36,7 @@ public:
     // `screenshotCacheDir` is where downloaded screenshots are kept between
     // sessions (the app passes its cache location; tests a scratch directory).
     CatalogService(ProviderRegistry &registry, IHttpClient &http, AddonTableModel *installed,
-                   BusyTracker *busy, QString screenshotCacheDir, QObject *parent = nullptr);
+                   OperationManager *busy, QString screenshotCacheDir, QObject *parent = nullptr);
     ~CatalogService() override;
     CatalogService(const CatalogService &) = delete("owns running catalog operations");
     CatalogService &operator=(const CatalogService &) = delete("owns running catalog operations");
@@ -48,7 +50,8 @@ public:
     void loadCatalog(const QString &query);
     // Apply confirmed migrations immediately, including to a visible preview.
     void syncInstalled();
-    void releaseChecked(const RowSource &source, const QDateTime &publishedAt);
+    void resetProfile();
+    void releaseChecked(const CatalogOffer &source, const QDateTime &publishedAt);
     [[nodiscard]] bool hasOffers() const { return !m_offers.empty(); }
     void rebind(const QList<InstalledAddon> &changes);
     void fetchCatalogDetails(int browseRow); // async screenshots + version history
@@ -72,7 +75,7 @@ signals:
 
 private:
     struct CheckedRelease {
-        RowSource source;
+        CatalogOffer source;
         QDateTime publishedAt;
 
         void applyTo(Offers &offers) const;
@@ -100,7 +103,7 @@ private:
     ProviderRegistry &m_registry;
     IHttpClient &m_http;
     AddonTableModel *m_installed;
-    BusyTracker *m_busy;
+    OperationManager *m_busy;
     QString m_screenshotCacheDir;
     AddonTableModel m_browse;
     Offers m_offers;

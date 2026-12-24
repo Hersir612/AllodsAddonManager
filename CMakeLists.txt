@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-project(allods-addon-manager VERSION 0.9.2 LANGUAGES CXX)
+project(allods-addon-manager VERSION 0.10.0 LANGUAGES CXX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Nothing here is a C++ module. Without this CMake scans every non-Qt target for
@@ -101,8 +101,13 @@ endif()
 # 6.12 is the floor: the strict-mode tier below, QDirListing and the QSaveFile
 # permission semantics the secret files rely on all date from 6.7–6.12.
 # LinguistTools is optional — without it the build succeeds and the UI stays English.
-find_package(Qt6 6.12 REQUIRED COMPONENTS Widgets Network Sql Concurrent
-             OPTIONAL_COMPONENTS LinguistTools)
+option(AAM_HEADLESS_TESTS_ONLY "Build only the libraries and tests that do not use Qt Widgets" OFF)
+if(AAM_HEADLESS_TESTS_ONLY)
+    find_package(Qt6 6.12 REQUIRED COMPONENTS Core Network Sql Concurrent)
+else()
+    find_package(Qt6 6.12 REQUIRED COMPONENTS Widgets Network Sql Concurrent
+                 OPTIONAL_COMPONENTS LinguistTools)
+endif()
 qt_standard_project_setup(REQUIRES 6.12)
 
 # Qt's own strictness switches, applied to every target of ours (not to QCoro).
@@ -152,12 +157,13 @@ FetchContent_Declare(qcoro
 FetchContent_MakeAvailable(qcoro)
 
 # --- Layered libraries --------------------------------------------------------
-# The codebase is split into three static libraries so the layering is enforced
+# The codebase is split into static libraries so the layering is enforced
 # by the linker, not just by convention:
 #   aam_domain   — UI-agnostic, provider-agnostic core (the lowest layer). It does
 #                  NOT link Qt Widgets/Gui, so it can't even accidentally touch UI.
 #   aam_providers— concrete source providers; depends on aam_domain only.
-#   aam_ui       — Qt Widgets UI; depends on aam_domain + aam_providers.
+#   aam_application — headless workflows shared by the GUI and CLI.
+#   aam_ui and aam_cli — frontends, both depend on aam_application.
 # A reference from a lower layer up to a higher one is now a link error.
 
 # --- aam_domain: the core ----------------------------------------------------
@@ -170,6 +176,8 @@ qt_add_library(aam_domain STATIC
     src/core/AddonDescParser.cpp
     src/core/InstalledScanner.cpp
     src/core/Database.cpp
+    src/core/Profiles.cpp
+    src/core/FileTransaction.cpp
     src/core/PathDetector.cpp
     src/core/QNetworkClient.cpp
     src/core/TokenStore.cpp
@@ -215,13 +223,30 @@ qt_add_library(aam_providers STATIC
 target_link_libraries(aam_providers PUBLIC aam_domain)
 target_link_libraries(aam_providers PRIVATE aam_qt_strict aam_warnings)
 
-# --- aam_ui: Qt Widgets UI (depends on domain + providers) -------------------
+# Shared workflows have no dependency on either frontend.
+qt_add_library(aam_application STATIC
+    src/application/AddonEncoding.cpp
+    src/application/ProfileService.cpp
+    src/application/InventoryService.cpp
+    src/application/BackupService.cpp
+    src/application/OperationManager.cpp
+    src/application/InstallService.cpp
+    src/application/UpdateService.cpp
+)
+target_link_libraries(aam_application PUBLIC aam_providers PRIVATE aam_qt_strict aam_warnings)
+
+if(AAM_HEADLESS_TESTS_ONLY)
+    enable_testing()
+    add_subdirectory(tests)
+    return()
+endif()
+
+# --- aam_ui: Qt Widgets UI --------------------------------------------------
 qt_add_library(aam_ui STATIC
     src/ui/AddonTableModel.cpp
     src/ui/AddonDelegate.cpp
     src/ui/DescriptionBrowser.cpp
     src/ui/CheckBoxHeader.cpp
-    src/ui/BusyTracker.cpp
     src/ui/BackupCoordinator.cpp
     src/ui/CatalogRows.cpp
     src/ui/CatalogService.cpp
@@ -239,21 +264,16 @@ qt_add_library(aam_ui STATIC
     src/ui/BackupDialog.cpp
     src/ui/MainWindow.cpp
 )
-target_link_libraries(aam_ui PUBLIC aam_domain aam_providers Qt6::Widgets)
+target_link_libraries(aam_ui PUBLIC aam_application Qt6::Widgets)
 target_link_libraries(aam_ui PRIVATE aam_qt_strict aam_warnings)
 
 # --- aam_cli: the headless commands (depends on domain + providers, no widgets) -
 qt_add_library(aam_cli STATIC
     src/cli/Cli.cpp
 )
-target_link_libraries(aam_cli PUBLIC aam_domain aam_providers PRIVATE aam_qt_strict aam_warnings)
+target_link_libraries(aam_cli PUBLIC aam_application PRIVATE aam_qt_strict aam_warnings)
 # The version a backup or update package is stamped with.
 target_compile_definitions(aam_cli PRIVATE AAM_VERSION="${PROJECT_VERSION}")
-
-# Umbrella so the test suite (and the executable) can link the whole stack with
-# one name, unchanged, while the libraries above keep the layering honest.
-add_library(aam_core INTERFACE)
-target_link_libraries(aam_core INTERFACE aam_ui)
 
 # --- Executable ---------------------------------------------------------------
 # app.qrc embeds the application icon so setWindowIcon() works on every platform
@@ -267,7 +287,7 @@ target_compile_definitions(allods-addon-manager PRIVATE AAM_VERSION="${PROJECT_V
 # Build only the `allods-addon-manager` target for a PGO build — the test exes link
 # the instrumented static libs and would otherwise need the gcov runtime too.
 if(AAM_PGO_COMPILE)
-    foreach(t aam_domain aam_providers aam_ui aam_cli allods-addon-manager)
+    foreach(t aam_domain aam_providers aam_application aam_ui aam_cli allods-addon-manager)
         target_compile_options(${t} PRIVATE ${AAM_PGO_COMPILE})
         target_link_options(${t} PRIVATE ${AAM_PGO_LINK})
     endforeach()

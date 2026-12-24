@@ -36,8 +36,8 @@ struct CatalogRequest {
 {
     if (!row || row->ambiguous || !row->source().isValid())
         return std::nullopt;
-    return CatalogRequest{.name = row->name, .source = row->source(),
-                          .action = catalogAction(row->phase, row->hasUpdate),};
+    return CatalogRequest{.name = row->name(), .source = row->source(),
+                          .action = catalogAction(row->operation.phase, row->update.hasUpdate),};
 }
 
 } // namespace aam

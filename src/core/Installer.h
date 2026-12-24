@@ -44,6 +44,7 @@ struct InstallRequest {
     TextEncoding localeEncoding = TextEncoding::Utf8;
     // Case-folded folder names blocked because the installed addon is ambiguous.
     QSet<QString> conflictingFolders;
+    QHash<QString, QString> existingFolders; // manifest name to folder, including bundle members
     // Builds the authorized download request for the chosen asset. Injected by the
     // caller (which owns the provider) so the Installer needs no provider/registry
     // dependency — keeping core/ free of any dependency on providers/.

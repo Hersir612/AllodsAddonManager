@@ -9,7 +9,7 @@
 #include "providers/Catalog.h"
 #include "providers/GitHubProvider.h"
 #include "providers/ProviderRegistry.h"
-#include "ui/BusyTracker.h"
+#include "application/OperationManager.h"
 #include "ui/CatalogRows.h"
 
 #include <QCryptographicHash>
@@ -30,7 +30,7 @@
 namespace aam {
 
 CatalogService::CatalogService(ProviderRegistry &registry, IHttpClient &http,
-                               AddonTableModel *installed, BusyTracker *busy,
+                               AddonTableModel *installed, OperationManager *busy,
                                QString screenshotCacheDir, QObject *parent)
     : QObject(parent)
     , m_registry(registry)
@@ -47,21 +47,30 @@ CatalogService::~CatalogService()
     m_detailStop.request_stop();
 }
 
+void CatalogService::resetProfile()
+{
+    cancel();
+    m_choices.clear();
+    m_browse.setRows({});
+    if (hasOffers())
+        syncInstalled();
+}
+
 void CatalogService::syncInstalled()
 {
     auto rows = buildCatalogRows(m_offers, m_installed->rows(), m_registry.github().authors());
     // The cached preview can omit a chosen source (e.g. alloder.ru).
     // Keep that choice until the full result, accepting newer user picks.
     for (const auto &old : m_browse.rows())
-        if (old.sourceChosen)
-            m_choices.insert(AddonMatch::normalizeName(old.name), old.source());
+        if (old.selection.sourceChosen)
+            m_choices.insert(AddonMatch::normalizeName(old.name()), old.source());
     for (auto &row : rows) {
-        if (row.sources.activate(m_choices.value(AddonMatch::normalizeName(row.name)))) {
-            row.sourceChosen = true;
-            row.latestVersion = row.sources.active()->version;
-            if (row.phase != RowPhase::NotInstalled) {
-                row.hasUpdate = row.updateAvailable();
-                row.phase = row.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
+        if (row.sources.activate(m_choices.value(AddonMatch::normalizeName(row.name())))) {
+            row.selection.sourceChosen = true;
+            row.update.latestVersion = row.sources.active()->version;
+            if (row.operation.phase != RowPhase::NotInstalled) {
+                row.update.hasUpdate = row.updateAvailable();
+                row.operation.phase = row.update.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
             }
         }
         // Tracked sources can be absent from the offers (e.g. a bundle).
@@ -97,18 +106,18 @@ void CatalogService::CheckedRelease::applyTo(AddonRow &row) const
         updated.ref = entry.ref;
         row.sources.add(std::move(updated));
     }
-    if (publishedAt.isValid() && sameCatalogSource(source.ref, row.metadataSource))
-        row.updatedAt = publishedAt;
+    if (row.catalog && publishedAt.isValid() && sameCatalogSource(source.ref, row.catalog->metadataSource))
+        row.catalog->updatedAt = publishedAt;
     if (!sameCatalogSource(row.source(), source.ref))
         return;
-    row.latestVersion = source.version;
-    if (row.phase != RowPhase::NotInstalled) {
-        row.hasUpdate = row.updateAvailable();
-        row.phase = row.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
+    row.update.latestVersion = source.version;
+    if (row.operation.phase != RowPhase::NotInstalled) {
+        row.update.hasUpdate = row.updateAvailable();
+        row.operation.phase = row.update.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
     }
 }
 
-void CatalogService::releaseChecked(const RowSource &source, const QDateTime &publishedAt)
+void CatalogService::releaseChecked(const CatalogOffer &source, const QDateTime &publishedAt)
 {
     const CheckedRelease checked{.source = source, .publishedAt = publishedAt};
     if (m_searchChecks) {
@@ -123,10 +132,10 @@ void CatalogService::releaseChecked(const RowSource &source, const QDateTime &pu
     // across dataChanged, which may re-enter the service.
     QStringList names;
     for (const auto &row : m_browse.rows()) {
-        if (std::ranges::any_of(row.sources.all(), [&source](const RowSource &entry) {
+        if (std::ranges::any_of(row.sources.all(), [&source](const CatalogOffer &entry) {
                 return sameCatalogSource(entry.ref, source.ref);
             }))
-            names.append(row.name);
+            names.append(row.name());
     }
     const QPointer<CatalogService> self(this);
     for (const auto &name : names) {
@@ -153,14 +162,14 @@ void CatalogService::rebind(const QList<InstalledAddon> &changes)
         m_choices.remove(key);
         m_choices.remove(repo);
         for (auto &row : rows) {
-            const auto name = AddonMatch::normalizeName(row.name);
+            const auto name = AddonMatch::normalizeName(row.name());
             if (name != key && name != repo && !row.sources.contains(addon.sourceRef))
                 continue;
             m_choices.remove(name);
             row.sources.add({.ref = addon.sourceRef, .version = {}});
             if (row.sources.activate(addon.sourceRef)) {
-                row.sourceChosen = false;
-                row.latestVersion = row.sources.active()->version;
+                row.selection.sourceChosen = false;
+                row.update.latestVersion = row.sources.active()->version;
             }
         }
     }
@@ -208,18 +217,18 @@ void CatalogService::fetchCatalogDetails(int browseRow)
     m_detailStop.request_stop();
     m_detailStop = std::stop_source();
     const auto &sources = r->sources.all();
-    const auto alloder = std::ranges::find_if(sources, [](const RowSource &s) {
+    const auto alloder = std::ranges::find_if(sources, [](const CatalogOffer &s) {
         return s.ref.type == SourceType::Alloder;
     });
     if (alloder == sources.end())
         return;
     // Served from the session cache — no network on re-selecting the same addon.
-    if (const auto it = m_detailCache.constFind(r->name); it != m_detailCache.constEnd()) {
-        emit catalogDetailsReady(r->name, it->screenshotPaths, it->versionsHtml);
+    if (const auto it = m_detailCache.constFind(r->name()); it != m_detailCache.constEnd()) {
+        emit catalogDetailsReady(r->name(), it->screenshotPaths, it->versionsHtml);
         return;
     }
     // Start this one on the fresh token (independent of the main operation's stop source).
-    QCoro::connect(doFetchCatalogDetails(alloder->ref, r->name, m_detailStop.get_token()), this, [] {});
+    QCoro::connect(doFetchCatalogDetails(alloder->ref, r->name(), m_detailStop.get_token()), this, [] {});
 }
 
 QCoro::Task<void> CatalogService::doLoadCatalog(QString query, std::stop_token token)

@@ -4,6 +4,8 @@
 #include "core/Types.h"
 
 #include <QString>
+#include <QHash>
+#include <QList>
 
 #include <optional>
 #include <vector>
@@ -23,6 +25,18 @@ namespace aam::AddonMatch {
 // The technical stem of an alloder .pak name, with the extension and the trailing
 // version/hash tokens stripped ("Universe_Meter_9_5f3a9c.pak" → "UniverseMeter").
 [[nodiscard]] QString pakStem(const QString &fileName);
+
+// Build once per provider search. Posting lists store positions in catalog
+// order so matching ties keep the provider's original preference.
+class Index {
+public:
+    explicit Index(std::vector<AddonInfo> catalog);
+    [[nodiscard]] std::vector<AddonInfo> candidates(const QString &name, const QString &folderName,
+                                                    const QString &author) const;
+private:
+    std::vector<AddonInfo> m_catalog;
+    QHash<QString, QList<std::size_t>> m_positions;
+};
 
 // All equally strong matches. Ties need an explicit source choice.
 [[nodiscard]] std::vector<AddonInfo> candidates(const QString &name, const QString &folderName,

@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/AddonTableModel.h"
 
-#include "core/Version.h"
 #include "ui/Theme.h"
 
 #include <QColor>
-#include <QGuiApplication>
-#include <QPalette>
 #include <QSet>
 
 #include <algorithm>
-#include <numeric>
 #include <ranges>
 
 namespace aam {
@@ -19,103 +15,19 @@ namespace {
 // Catalog rows (Browse) aren't selectable for "update"; installed ones are.
 [[nodiscard]] bool isSelectable(const AddonRow &r)
 {
-    return !r.catalog && !r.missing && !r.ambiguous && r.phase != RowPhase::NotInstalled;
+    return !r.catalog && !r.missing && !r.ambiguous && r.operation.phase != RowPhase::NotInstalled;
 }
 } // namespace
 
-bool SourceList::contains(const SourceRef &ref) const
+QList<InstalledAddon> AddonTableModel::inventory() const
 {
-    return std::ranges::contains(m_sources, ref, &RowSource::ref);
-}
-
-const RowSource *SourceList::active() const noexcept
-{
-    return m_active && !m_sources.isEmpty() ? &m_sources.at(*m_active) : nullptr;
-}
-
-const SourceRef &SourceList::activeRef() const noexcept
-{
-    static const SourceRef kNone;
-    const RowSource *source = active();
-    return source ? source->ref : kNone;
-}
-
-void SourceList::add(RowSource source)
-{
-    if (!source.ref.isValid())
-        return;
-    const auto known = std::ranges::find(m_sources, source.ref, &RowSource::ref);
-    if (known != m_sources.end()) {
-        if (!source.version.isEmpty())
-            *known = std::move(source);
-        return;
+    QList<InstalledAddon> items;
+    items.reserve(m_rows.size());
+    for (const auto &row : m_rows) {
+        if (!row.catalog)
+            items.append(row.installed);
     }
-    if (source.ref.type == SourceType::GitLab) {
-        // Release and branch variants of one GitLab project (same host and
-        // projectId string — "18" and "group/meter" are different projects)
-        // are one addon: keep a single entry and let the newest reference
-        // replace the old one in place, so the active index stays valid.
-        const auto sameProject = [&ref = source.ref](const RowSource &listed) {
-            return listed.ref.type == SourceType::GitLab && listed.ref.projectId == ref.projectId
-                && listed.ref.host.compare(ref.host, Qt::CaseInsensitive) == 0;
-        };
-        const auto it = std::ranges::find_if(m_sources, sameProject);
-        if (it != m_sources.end()) {
-            const bool sameVariant = it->ref.branch == source.ref.branch
-                && it->ref.pathFilter == source.ref.pathFilter;
-            const QString version = sameVariant ? it->version : QString(); // empty new version = "unknown"
-            *it = std::move(source);
-            if (it->version.isEmpty())
-                it->version = version;
-            return;
-        }
-    }
-    m_sources.push_back(std::move(source));
-    if (m_sources.size() == 1)
-        m_active = 0;
-}
-
-bool SourceList::activate(int index)
-{
-    if (index < 0 || index >= m_sources.size())
-        return false;
-    m_active = index;
-    return true;
-}
-
-bool SourceList::activate(const SourceRef &ref)
-{
-    const auto it = std::ranges::find(m_sources, ref, &RowSource::ref);
-    return it != m_sources.end() && activate(std::saturating_cast<int>(it - m_sources.begin()));
-}
-
-void SourceList::setActiveVersion(const QString &version)
-{
-    if (m_active && !m_sources.isEmpty())
-        (m_sources.begin() + *m_active)->version = version;
-}
-
-void SourceList::orderBy(std::function_ref<int(const RowSource &)> rank)
-{
-    const SourceRef inUse = activeRef();
-    std::ranges::stable_sort(m_sources, {}, rank);
-    if (!activate(inUse))
-        clearChoice();
-}
-
-bool AddonRow::updateAvailable() const
-{
-    const auto *entry = sources.active();
-    if (!entry)
-        return isNewerVersion(installedVersion, latestVersion);
-    // A deployment source (branch install / .aam.json) is current only when
-    // every commit matches what is on disk: the dependency map (nullopt and
-    // empty both mean "no dependencies recorded") and the main addon SHA.
-    if (entry->revisions && *entry->revisions != installedRevisions)
-        return true;
-    if (!entry->revision.isEmpty() && entry->revision != installedRevision)
-        return true;
-    return isNewerVersion(installedVersion, latestVersion);
+    return items;
 }
 
 AddonTableModel::AddonTableModel(QObject *parent)
@@ -135,7 +47,7 @@ int AddonTableModel::columnCount(const QModelIndex &parent) const
 
 namespace {
 
-[[nodiscard]] QString versionLabel(QString version, const RowSource *source)
+[[nodiscard]] QString versionLabel(QString version, const CatalogOffer *source)
 {
     if (!source)
         return version;
@@ -154,7 +66,7 @@ namespace {
 
 QString AddonRow::availableLabel() const
 {
-    return versionLabel(latestVersion, sources.active());
+    return versionLabel(update.latestVersion, sources.active());
 }
 
 namespace {
@@ -163,9 +75,9 @@ QVariant displayText(const AddonRow &r, int column)
 {
     switch (column) {
     case col(TableColumn::Name):
-        return r.source().branch.isEmpty() ? r.name : r.name + QStringLiteral("  ·  ") + r.source().branch;
+        return r.source().branch.isEmpty() ? r.name() : r.name() + QStringLiteral("  ·  ") + r.source().branch;
     case col(TableColumn::Current): // installed version (empty for catalog-only rows)
-        return r.missing ? AddonTableModel::tr("(missing)") : r.installedVersion;
+        return r.missing ? AddonTableModel::tr("(missing)") : r.installed.version();
     case col(TableColumn::Available): // latest version (empty until checked)
         return r.availableLabel();
     default: // Source and Action are painted by the delegate
@@ -175,27 +87,27 @@ QVariant displayText(const AddonRow &r, int column)
 
 QString toolTip(const AddonRow &r)
 {
-    QStringList lines{r.name};
+    QStringList lines{r.name()};
     if (r.ambiguous)
         lines << AddonTableModel::tr("Several folders share this addon name. Keep only one to manage it.");
-    if (!r.author.isEmpty())
-        lines << AddonTableModel::tr("by %1").arg(r.author);
+    if (!r.author().isEmpty())
+        lines << AddonTableModel::tr("by %1").arg(r.author());
     if (r.source().type == SourceType::GitHub || r.source().type == SourceType::GitLab)
         lines << r.source().displayId();
     for (const auto &[project, branch] : r.source().dependencyBranches.asKeyValueRange())
         lines << project + QStringLiteral(" @ ") + branch;
-    if (!r.installedRevision.isEmpty())
-        lines << r.installedRevision;
-    for (const auto &[project, sha] : r.installedRevisions.asKeyValueRange())
+    if (!r.installed.revision.isEmpty())
+        lines << r.installed.revision;
+    for (const auto &[project, sha] : r.installed.revisions.asKeyValueRange())
         lines << project + QStringLiteral(" · ") + sha;
-    if (const auto *active = r.sources.active(); active && active->revisions && r.hasUpdate)
+    if (const auto *active = r.sources.active(); active && active->revisions && r.update.hasUpdate)
         for (const auto &[project, sha] : active->revisions->asKeyValueRange())
             lines << QStringLiteral("→ ") + project + QLatin1Char(' ') + sha;
     if (const auto *active = r.sources.active(); active && (active->prerelease || active->versionOrigin != VersionOrigin::Current))
         lines << r.availableLabel();
-    if (!r.tags.isEmpty())
-        lines << r.tags.join(QStringLiteral(", "));
-    for (const QString &extra : {r.message, r.path})
+    if (r.catalog && !r.catalog->tags.isEmpty())
+        lines << r.catalog->tags.join(QStringLiteral(", "));
+    for (const QString &extra : {r.operation.message, r.installed.path})
         if (!extra.isEmpty())
             lines << extra;
     return lines.join(QLatin1Char('\n'));
@@ -205,32 +117,31 @@ QVariant foreground(const AddonRow &r, int column)
 {
     if (r.missing)
         return QColor(Qt::gray);
-    if (column == col(TableColumn::Available) && r.hasUpdate)
+    if (column == col(TableColumn::Available) && r.update.hasUpdate)
         return Theme::updateAvailableText(); // a newer version is available
     return {};
 }
 
 void refreshVersion(AddonRow &row)
 {
-    row.checking = false;
-    row.latestVersion = row.sources.active()->version;
-    row.hasUpdate = !row.missing && !row.installedVersion.isEmpty() && row.updateAvailable();
-    if (row.phase == RowPhase::Checking || row.phase == RowPhase::CheckError || row.phase == RowPhase::Error) {
-        row.phase = RowPhase::Idle;
-        row.message.clear();
-    }
-    if (row.phase == RowPhase::UpdateAvailable || row.phase == RowPhase::UpToDate || row.phase == RowPhase::Idle) {
-        if (row.latestVersion.isEmpty() || row.installedVersion.isEmpty())
-            row.phase = RowPhase::Idle;
+    auto &operation = row.operation;
+    operation.checking = false;
+    row.update.latestVersion = row.sources.active()->version;
+    row.update.hasUpdate = !row.missing && !row.installed.version().isEmpty() && row.updateAvailable();
+    if (operation.phase == RowPhase::Checking || operation.phase == RowPhase::CheckError || operation.phase == RowPhase::Error)
+        operation = {};
+    if (operation.phase == RowPhase::UpdateAvailable || operation.phase == RowPhase::UpToDate || operation.phase == RowPhase::Idle) {
+        if (row.update.latestVersion.isEmpty() || row.installed.version().isEmpty())
+            operation.phase = RowPhase::Idle;
         else
-            row.phase = row.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
+            operation.phase = row.update.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
     }
 }
 
 QStringList sourceLabels(const AddonRow &r)
 {
     QStringList names;
-    for (const RowSource &s : r.sources.all()) {
+    for (const CatalogOffer &s : r.sources.all()) {
         QString label = sourceTypeName(s.ref.type);
         if (s.ref.type == SourceType::GitHub || s.ref.type == SourceType::GitLab)
             label += QStringLiteral(" · ") + s.ref.displayId();
@@ -248,29 +159,29 @@ QVariant customRole(const AddonRow &r, int role)
     case AddonTableModel::AmbiguousRole:
         return r.ambiguous;
     case AddonTableModel::CatalogRole:
-        return r.catalog;
+        return r.catalog.has_value();
     case AddonTableModel::MissingRole:
         return r.missing;
     case AddonTableModel::PhaseRole:
-        return std::to_underlying(r.checking ? RowPhase::Checking : r.phase);
+        return std::to_underlying(r.operation.checking ? RowPhase::Checking : r.operation.phase);
     case AddonTableModel::PercentRole:
-        return r.percent ? QVariant(*r.percent) : QVariant(); // invalid = unknown
+        return r.operation.percent ? QVariant(*r.operation.percent) : QVariant(); // invalid = unknown
     case AddonTableModel::SourceTypeRole:
         return static_cast<int>(r.source().type);
     case AddonTableModel::HasUpdateRole:
-        return r.hasUpdate;
+        return r.update.hasUpdate;
     case AddonTableModel::MessageRole:
-        return r.message;
+        return r.operation.message;
     case AddonTableModel::AuthorRole:
-        return r.author;
+        return r.author();
     case AddonTableModel::TagsRole:
-        return r.tags;
+        return r.catalog ? r.catalog->tags : QStringList();
     case AddonTableModel::DownloadsRole:
-        return r.downloads;
+        return r.catalog ? r.catalog->downloads : 0;
     case AddonTableModel::DescriptionRole:
-        return r.description;
+        return r.catalog ? r.catalog->description : QString();
     case AddonTableModel::NameRole:
-        return r.name;
+        return r.name();
     case AddonTableModel::SourceCountRole:
         return r.sources.size();
     case AddonTableModel::SourceNamesRole:
@@ -295,7 +206,7 @@ QVariant AddonTableModel::data(const QModelIndex &index, int role) const
     switch (role) {
     case Qt::CheckStateRole:
         if (index.column() == col(TableColumn::Name) && isSelectable(r))
-            return r.selected ? Qt::Checked : Qt::Unchecked;
+            return r.selection.selected ? Qt::Checked : Qt::Unchecked;
         return {};
     case Qt::DisplayRole:
         return displayText(r, index.column());
@@ -318,7 +229,7 @@ bool AddonTableModel::setData(const QModelIndex &index, const QVariant &value, i
     if (role == ActiveSourceRole) {
         if (r.ambiguous || !r.sources.activate(value.toInt()))
             return false;
-        r.sourceChosen = true;
+        r.selection.sourceChosen = true;
         refreshVersion(r);
         emit dataChanged(this->index(index.row(), 0), this->index(index.row(), kTableColumnCount - 1));
         return true;
@@ -327,7 +238,7 @@ bool AddonTableModel::setData(const QModelIndex &index, const QVariant &value, i
     if (role == Qt::CheckStateRole && index.column() == col(TableColumn::Name)) {
         if (!isSelectable(r))
             return false;
-        r.selected = (value.toInt() == Qt::Checked);
+        r.selection.selected = (value.toInt() == Qt::Checked);
         emit dataChanged(index, index, {Qt::CheckStateRole});
         return true;
     }
@@ -349,17 +260,17 @@ QStringList AddonTableModel::selectedNames() const
 {
     QStringList out;
     for (const AddonRow &r : m_rows)
-        if (r.selected && isSelectable(r))
-            out << r.name;
+        if (r.selection.selected && isSelectable(r))
+            out << r.name();
     return out;
 }
 
 void AddonTableModel::clearSelection()
 {
     for (auto [i, row] : std::views::enumerate(m_rows)) {
-        if (!row.selected)
+        if (!row.selection.selected)
             continue;
-        row.selected = false;
+        row.selection.selected = false;
         const QModelIndex cell = index(static_cast<int>(i), col(TableColumn::Name));
         emit dataChanged(cell, cell, {Qt::CheckStateRole});
     }
@@ -399,17 +310,17 @@ void AddonTableModel::setRows(QList<AddonRow> rows)
     for (const auto &row : std::as_const(rows)) {
         if (row.catalog)
             continue;
-        if (seen.contains(row.name))
-            duplicates.insert(row.name);
-        seen.insert(row.name);
+        if (seen.contains(row.name()))
+            duplicates.insert(row.name());
+        seen.insert(row.name());
     }
     for (auto &row : rows) {
         if (!row.catalog)
-            row.ambiguous = duplicates.contains(row.name);
+            row.ambiguous = duplicates.contains(row.name());
         if (row.ambiguous) {
-            row.selected = false;
-            row.hasUpdate = false;
-            row.checking = false;
+            row.selection = {};
+            row.update = {};
+            row.operation = {};
         }
     }
     beginResetModel();
@@ -441,7 +352,7 @@ const AddonRow *AddonTableModel::findByName(const QString &name) const
 
 QString AddonTableModel::nameAt(int row) const
 {
-    return (row >= 0 && row < m_rows.size()) ? m_rows.at(row).name : QString();
+    return (row >= 0 && row < m_rows.size()) ? m_rows.at(row).name() : QString();
 }
 
 } // namespace aam

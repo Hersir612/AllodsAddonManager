@@ -86,42 +86,42 @@ void CatalogCard::clearShots()
 void CatalogCard::showRow(const AddonRow *r, bool branchPicker)
 {
     m_branch->setVisible(branchPicker && r != nullptr && !r->ambiguous && r->source().type == SourceType::GitLab);
-    const int scroll = r && m_selectedBrowseName == r->name ? m_browseDetail->verticalScrollBar()->value() : 0;
+    const int scroll = r && m_selectedBrowseName == r->name() ? m_browseDetail->verticalScrollBar()->value() : 0;
     clearShots();
     m_detailTabs->setTabEnabled(2, false);
     m_history->clear();
     m_catalogAction->hide();
     m_catalogInfo->clear();
-    if (!r) {
+    if (!r || !r->catalog) {
         m_selectedBrowseName.clear();
         m_browseDetail->clear();
         return;
     }
-    m_selectedBrowseName = r->name;
-    m_catalogInfo->setText(QStringList{r->name, r->source().displayId(), r->availableLabel()}.join(QStringLiteral("  ·  ")));
+    m_selectedBrowseName = r->name();
+    m_catalogInfo->setText(QStringList{r->name(), r->source().displayId(), r->availableLabel()}.join(QStringLiteral("  ·  ")));
     if (!r->ambiguous) {
-        m_catalogAction->setText(catalogActionLabel(catalogAction(r->phase, r->hasUpdate)));
+        m_catalogAction->setText(catalogActionLabel(catalogAction(r->operation.phase, r->update.hasUpdate)));
         m_catalogAction->show();
     }
 
-    QString html = QStringLiteral("<h3>%1</h3>").arg(r->name.toHtmlEscaped());
+    QString html = QStringLiteral("<h3>%1</h3>").arg(r->name().toHtmlEscaped());
     QStringList meta;
-    if (!r->author.isEmpty())
-        meta << tr("Author: %1").arg(r->author.toHtmlEscaped());
-    if (!r->gameVersion.isEmpty())
-        meta << tr("for Allods %1").arg(r->gameVersion.toHtmlEscaped());
-    if (r->updatedAt.isValid())
-        meta << tr("updated %1").arg(QLocale().toString(r->updatedAt.date(), QLocale::ShortFormat));
-    if (r->downloads > 0)
-        meta << tr("%n download(s)", nullptr, r->downloads);
-    if (r->downloadsMonth > 0)
-        meta << tr("%n this month", nullptr, r->downloadsMonth);
-    if (!r->tags.isEmpty())
-        meta << tr("Tags: %1").arg(r->tags.join(QStringLiteral(", ")).toHtmlEscaped());
+    if (!r->author().isEmpty())
+        meta << tr("Author: %1").arg(r->author().toHtmlEscaped());
+    if (!r->catalog->gameVersion.isEmpty())
+        meta << tr("for Allods %1").arg(r->catalog->gameVersion.toHtmlEscaped());
+    if (r->catalog->updatedAt.isValid())
+        meta << tr("updated %1").arg(QLocale().toString(r->catalog->updatedAt.date(), QLocale::ShortFormat));
+    if (r->catalog->downloads > 0)
+        meta << tr("%n download(s)", nullptr, r->catalog->downloads);
+    if (r->catalog->downloadsMonth > 0)
+        meta << tr("%n this month", nullptr, r->catalog->downloadsMonth);
+    if (!r->catalog->tags.isEmpty())
+        meta << tr("Tags: %1").arg(r->catalog->tags.join(QStringLiteral(", ")).toHtmlEscaped());
     if (!meta.isEmpty())
         html += QStringLiteral("<p>%1</p>").arg(meta.join(QStringLiteral(" · ")));
 
-    QString desc = r->description.isEmpty() ? r->previewBody : r->description;
+    QString desc = r->catalog->description.isEmpty() ? r->catalog->previewBody : r->catalog->description;
     if (desc.isEmpty()) {
         html += QStringLiteral("<p>%1</p>").arg(tr("No description."));
     } else {

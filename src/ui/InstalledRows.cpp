@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/InstalledRows.h"
 
-#include "core/Version.h"
+#include "application/InventoryService.h"
 #include "core/Defaults.h"
 
 #include <QHash>
-#include <QSet>
 
 #include <algorithm>
 #include <utility>
@@ -25,13 +24,13 @@ void carryOver(AddonRow &row, const AddonRow &was)
     // same place. If the database now names another source — the addon was
     // reinstalled from elsewhere — that install is the newer decision, and the
     // tracked source is the one in use.
-    const SourceRef trackedNow = row.source();
-    const SourceRef trackedBefore = was.sources.isEmpty() ? SourceRef() : was.sources.all().constFirst().ref;
-    for (const RowSource &s : was.sources.all()) {
+    const auto &trackedNow = row.installed.sourceRef;
+    const auto &trackedBefore = was.installed.sourceRef;
+    for (const CatalogOffer &s : was.sources.all()) {
         // The DB-seeded source is the newer decision: a remembered source of
         // the same GitLab project (e.g. the release variant before a branch
         // switch changed the tracked ref) must not overwrite it in place.
-        const auto sameProject = [&s](const RowSource &listed) {
+        const auto sameProject = [&s](const CatalogOffer &listed) {
             return listed.ref.type == SourceType::GitLab && s.ref.type == SourceType::GitLab
                 && listed.ref.projectId == s.ref.projectId
                 && listed.ref.host.compare(s.ref.host, Qt::CaseInsensitive) == 0;
@@ -43,17 +42,17 @@ void carryOver(AddonRow &row, const AddonRow &was)
     if (!trackedNow.isValid() && !was.sources.active())
         row.sources.clearChoice();
     else if (!trackedNow.isValid() || trackedNow == trackedBefore)
-        row.sourceChosen = row.sources.activate(was.source()) && was.sourceChosen;
-    const RowSource *active = row.sources.active();
+        row.selection.sourceChosen = row.sources.activate(was.source()) && was.selection.sourceChosen;
+    const CatalogOffer *active = row.sources.active();
     if (!active)
         return;
-    row.latestVersion = active->version.isEmpty() && active->ref == was.source() ? was.latestVersion
-                                                                                : active->version;
+    row.update.latestVersion = active->version.isEmpty() && active->ref == was.source()
+        ? was.update.latestVersion : active->version;
 
-    if (row.latestVersion.isEmpty() || row.missing)
+    if (row.update.latestVersion.isEmpty() || row.missing)
         return; // never checked: stays Idle
-    row.hasUpdate = row.updateAvailable();
-    row.phase = row.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
+    row.update.hasUpdate = row.updateAvailable();
+    row.operation.phase = row.update.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
 }
 
 } // namespace
@@ -88,66 +87,41 @@ QList<AddonRow> buildInstalledRows(const QList<InstalledAddon> &scanned,
                                    const QList<InstalledAddon> &tracked,
                                    const QList<AddonRow> &previous)
 {
-    // One lookup table per input instead of a search per addon.
-    QHash<QString, const InstalledAddon *> trackedByName;
-    trackedByName.reserve(tracked.size());
-    for (const InstalledAddon &t : tracked)
-        trackedByName.insert(t.name, &t);
     QHash<QString, const AddonRow *> previousByName;
     previousByName.reserve(previous.size());
     for (const AddonRow &p : previous)
-        previousByName.insert(p.name, &p);
+        previousByName.insert(p.installed.name, &p);
 
     QList<AddonRow> rows;
     rows.reserve(scanned.size() + tracked.size());
-    QSet<QString> onDisk;
 
     const auto finish = [&](AddonRow row) {
-        if (const AddonRow *was = previousByName.value(row.name); was && !was->ambiguous && was->path == row.path) {
+        const auto *was = previousByName.value(row.installed.name);
+        if (was && !was->ambiguous && was->installed.path == row.installed.path) {
             carryOver(row, *was);
-            row.selected = was->selected && !row.missing;
-            if ((was->phase == RowPhase::Error || was->phase == RowPhase::CheckError)
-                && row.source() == was->source() && !row.missing && row.installedVersion == was->installedVersion) {
-                row.phase = was->phase;
-                row.message = was->message;
-                row.hasUpdate = was->hasUpdate;
+            row.selection.selected = was->selection.selected && !row.missing;
+            if ((was->operation.phase == RowPhase::Error || was->operation.phase == RowPhase::CheckError)
+                && !row.missing && row.source() == was->source()
+                && row.installed.sourceRef == was->installed.sourceRef
+                && row.installed.version() == was->installed.version()
+                && row.installed.revision == was->installed.revision
+                && row.installed.revisions == was->installed.revisions) {
+                row.operation.phase = was->operation.phase;
+                row.operation.message = was->operation.message;
+                row.update.hasUpdate = was->update.hasUpdate;
             }
         }
         rows.push_back(std::move(row));
     };
 
-    for (const InstalledAddon &s : scanned) {
-        AddonRow r;
-        r.name = s.name;
-        r.author = s.author;
-        r.path = s.path;
-        r.installedVersion = s.manifestVersion;
-        if (const InstalledAddon *t = trackedByName.value(s.name)) {
-            r.managed = true;
-            r.installedRevision = t->revision;
-            r.installedRevisions = t->revisions;
-            if (t->sourceRef.isValid())
-                r.sources.add({.ref = t->sourceRef, .version = QString(), .revision = t->revision});
-            if (!t->trackedVersion.isEmpty())
-                r.installedVersion = t->trackedVersion;
-        }
-        r.phase = RowPhase::Idle;
-        onDisk.insert(s.name);
-        finish(std::move(r));
-    }
-    // Tracked addons whose folder has been deleted on disk → shown as missing.
-    for (const InstalledAddon &t : tracked) {
-        if (onDisk.contains(t.name))
-            continue;
-        AddonRow r;
-        r.name = t.name;
-        if (t.sourceRef.isValid())
-            r.sources.add({.ref = t.sourceRef, .version = QString()});
-        r.installedVersion = t.trackedVersion;
-        r.managed = true;
-        r.missing = true;
-        r.phase = RowPhase::Missing;
-        finish(std::move(r));
+    for (const auto &item : InventoryService::merge(scanned, tracked)) {
+        AddonRow row;
+        row.installed = item;
+        row.missing = item.path.isEmpty();
+        row.operation.phase = row.missing ? RowPhase::Missing : RowPhase::Idle;
+        if (item.sourceRef.isValid())
+            row.sources.add({.ref = item.sourceRef, .version = QString(), .revision = item.revision});
+        finish(std::move(row));
     }
     return rows;
 }

@@ -130,6 +130,11 @@ struct InstalledAddon {
     QString revision;        // main addon commit SHA (branch installs; empty for releases)
     Revisions revisions;     // dependency project -> commit SHA (branch installs only)
     bool managed = false;    // present in provenance DB
+
+    [[nodiscard]] const QString &version() const noexcept
+    {
+        return trackedVersion.isEmpty() ? manifestVersion : trackedVersion;
+    }
 };
 
 } // namespace aam

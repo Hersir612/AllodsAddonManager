@@ -11,7 +11,7 @@
 #include "providers/Catalog.h"
 #include "ui/AddonTableModel.h"
 #include "ui/AddonEncoding.h"
-#include "ui/BusyTracker.h"
+#include "application/OperationManager.h"
 
 #include <QObject>
 
@@ -50,14 +50,25 @@ public:
     [[nodiscard]] bool rootReady() const;
     [[nodiscard]] EncodingMode encodingMode() const noexcept { return m_encodingMode; }
     [[nodiscard]] std::optional<TextEncoding> detectedEncoding() const noexcept { return m_detected; }
-    [[nodiscard]] BusyTracker *busyTracker() noexcept { return &m_busy; }
+    [[nodiscard]] OperationManager *operationManager() noexcept { return &m_busy; }
     void setAddonsRoot(const QString &path);
+    [[nodiscard]] QList<Profile> profiles() const { return m_db.profiles(); }
+    [[nodiscard]] qint64 profileId() const { return m_db.profileId(); }
+    [[nodiscard]] Result<void> selectProfile(const QString &path, ProfileSelection selection = ProfileSelection::Remember);
+    [[nodiscard]] Result<void> renameProfile(qint64 id, const QString &name);
+    [[nodiscard]] Result<void> deleteProfile(qint64 id);
+    [[nodiscard]] QStringList unassigned() const { return m_db.unassigned(); }
+    [[nodiscard]] Result<void> assign(const QString &name, const QString &folder);
+    [[nodiscard]] Result<void> recoverFiles(ConfirmRecovery confirm = ConfirmRecovery::No) { return m_db.recoverFiles(confirm); }
     // Look at another addons folder without saving it as the user's choice.
     void useAddonsRootForThisRun(const QString &path);
 
     [[nodiscard]] CatalogSettings catalogSettings() const;
     [[nodiscard]] GitLabProvider &gitlab() noexcept { return m_registry.gitlab(); }
     void installChoice(const InstallChoice &choice, const QString &rowName);
+    [[nodiscard]] Result<void> validatePreferences(
+        const CatalogSettings &config,
+        CatalogSettings::InvalidAuthors policy = CatalogSettings::InvalidAuthors::Preserve) const;
     [[nodiscard]] Result<void> savePreferences(
         const CatalogSettings &config, EncodingMode mode,
         CatalogSettings::InvalidAuthors policy = CatalogSettings::InvalidAuthors::Preserve);
@@ -107,6 +118,8 @@ signals:
     void recoveryRequired(const aam::Error &error);
     void busyChanged(bool busy);
     void updateCheckStarted();
+    void profilesChanged();
+    void profileActivated();
     void remoteBackupsListed(const QList<WebDavStorage::RemoteFile> &files, const QString &error);
     void previewReady(const QString &path);
     void backupCreated();
@@ -116,6 +129,8 @@ signals:
                              const QString &versionsHtml);
 
 private:
+    void loadInitialProfile();
+    void selectInitialCandidate();
     void report(const Result<void> &saved); // a failed settings write, to the status bar
 
     QNetworkClient m_http;
@@ -123,14 +138,17 @@ private:
     ProviderRegistry m_registry{m_http, m_tokens};
     Database m_db;
     AddonTableModel m_installed;
-    BusyTracker m_busy; // shared with the coordinators
+    OperationManager m_busy; // shared with the coordinators
     // Read by the coordinators through the callbacks they are given, so declared
     // before them.
     QString m_addonsRoot;
     QString m_startupProblem;
     const std::optional<TextEncoding> m_detected = AddonEncoding::detect();
     EncodingMode m_encodingMode = EncodingMode::Cp1251;
-    std::stop_source m_stop;
+    quint64 m_scanGeneration = 0;
+    bool m_scanning = false;
+    bool m_checkAfterScan = false;
+    std::optional<SourceRef> m_pendingCatalogInstall;
     // Concerns extracted from this controller; it stays a facade + composition root
     // and keeps owning the installed model + the rescan/provenance logic.
     //

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core/Error.h"
+#include "core/FsUtil.h"
 #include "core/Types.h"
 
 #include <QDateTime>
@@ -9,10 +10,13 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <QTemporaryDir>
+#include <optional>
 
 #include <expected>
 #include <functional>
 #include <stop_token>
+#include <utility>
 #include <vector>
 
 // Backup / restore of installed addons AND their settings.
@@ -82,6 +86,43 @@ using Progress = std::function<bool(qint64 done, qint64 total)>;
 
 enum class Parts { Files, Settings, Both };
 using Selection = QHash<QString, Parts>;
+
+// Own the staging directories until the caller commits the swaps or cancels.
+// Each entry's file/config flags are derived from the swaps added with it.
+// Preparation is independent of the database and safe on a worker thread.
+class PreparedRestore {
+public:
+    PreparedRestore(std::optional<QTemporaryDir> addons, std::optional<QTemporaryDir> configs)
+        : m_addons(std::move(addons)), m_configs(std::move(configs))
+    {}
+
+    void add(Entry entry, std::optional<FsUtil::FileSwap> files, std::optional<FsUtil::FileSwap> config)
+    {
+        if (!files && !config)
+            return;
+        entry.hasFiles = files.has_value();
+        entry.hasConfig = config.has_value();
+        if (files)
+            m_swaps.push_back(std::move(*files));
+        if (config)
+            m_swaps.push_back(std::move(*config));
+        m_entries.append(std::move(entry));
+    }
+
+    [[nodiscard]] const QList<Entry> &entries() const noexcept { return m_entries; }
+    [[nodiscard]] const std::vector<FsUtil::FileSwap> &swaps() const noexcept { return m_swaps; }
+
+private:
+    std::optional<QTemporaryDir> m_addons;
+    std::optional<QTemporaryDir> m_configs;
+    std::vector<FsUtil::FileSwap> m_swaps;
+    QList<Entry> m_entries;
+};
+
+[[nodiscard]] Result<PreparedRestore> prepareRestore(
+    const QString &zipPath, const QString &addonsRoot, const QStringList &names = {},
+    const std::optional<Selection> &selection = {}, const Progress &progress = {},
+    const std::stop_token &token = {});
 
 // The selection must be nonempty and every requested component must be present.
 // Both means both, even if an archive changed after preview. Returns the

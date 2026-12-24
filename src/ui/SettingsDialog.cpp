@@ -36,6 +36,7 @@
 #include <QScrollArea>
 
 #include <concepts>
+#include <algorithm>
 
 namespace aam {
 
@@ -89,6 +90,7 @@ QWidget *SettingsDialog::buildGeneralPage()
     general->addRow(tr("Language:"), m_language);
 
     m_path = new QLineEdit(m_controller->addonsRoot(), this);
+    addProfileControls(general);
     auto *browse = new QPushButton(tr("Browse…"), this);
     connect(browse, &QPushButton::clicked, this, &SettingsDialog::browseForFolder);
     auto *pickGame = new QPushButton(tr("Game folder…"), this);
@@ -125,6 +127,74 @@ QWidget *SettingsDialog::buildGeneralPage()
     hint->setWordWrap(true);
     general->addRow(QString(), hint);
     return generalPage;
+}
+
+void SettingsDialog::addProfileControls(QFormLayout *layout)
+{
+    m_profileName = new QLineEdit(this);
+    m_profileName->setObjectName(QStringLiteral("profileName"));
+    for (const auto &profile : m_controller->profiles()) {
+        if (profile.id == m_controller->profileId())
+            m_profileName->setText(profile.name);
+    }
+    auto *row = new QHBoxLayout;
+    row->addWidget(m_profileName);
+    auto *add = new QPushButton(tr("Add profile…"), this);
+    auto *remove = new QPushButton(tr("Remove profile…"), this);
+    row->addWidget(add);
+    row->addWidget(remove);
+    layout->addRow(tr("Client name:"), row);
+    connect(add, &QPushButton::clicked, this, [this] {
+        const auto dir = QFileDialog::getExistingDirectory(this, tr("Select the Addons folder"));
+        if (dir.isEmpty())
+            return;
+        m_path->setText(dir);
+        m_profileName->clear();
+        m_backupPath->clear();
+        m_profileName->setFocus();
+    });
+    connect(remove, &QPushButton::clicked, this, &SettingsDialog::removeProfile);
+    if (m_controller->unassigned().isEmpty())
+        return;
+    auto *assign = new QPushButton(tr("Link an unassigned installation…"), this);
+    layout->addRow(assign);
+    connect(assign, &QPushButton::clicked, this, [this, assign] {
+        const auto name = QInputDialog::getItem(this, tr("Link to current client"), tr("Addon:"),
+                                                 m_controller->unassigned(), 0, false);
+        if (name.isEmpty())
+            return;
+        const auto folder = QInputDialog::getText(this, tr("Link to current client"), tr("Folder in %1").arg(m_controller->addonsRoot()),
+                                                  QLineEdit::Normal, name);
+        if (folder.isEmpty())
+            return;
+        if (auto result = m_controller->assign(name, folder); !result)
+            QMessageBox::warning(this, tr("Settings"), result.error().message);
+        assign->setEnabled(!m_controller->unassigned().isEmpty());
+    });
+}
+
+void SettingsDialog::removeProfile()
+{
+    QStringList choices;
+    QMap<QString, qint64> ids;
+    for (const auto &profile : m_controller->profiles()) {
+        if (profile.id != m_controller->profileId() && !profile.root.isEmpty()) {
+            const auto label = profile.name + QStringLiteral(" — ") + profile.root;
+            choices << label;
+            ids.insert(label, profile.id);
+        }
+    }
+    if (choices.isEmpty()) {
+        QMessageBox::information(this, tr("Settings"), tr("Switch to a different profile before removing this one."));
+        return;
+    }
+    const auto label = QInputDialog::getItem(this, tr("Remove profile…"), tr("Inactive client:"), choices, 0, false);
+    if (!ids.contains(label) || QMessageBox::question(this, tr("Remove profile…"),
+            tr("Delete the records for %1 now? Game files and backups will be kept.").arg(label),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    if (const auto result = m_controller->deleteProfile(ids.value(label)); !result)
+        QMessageBox::warning(this, tr("Settings"), result.error().message);
 }
 
 QWidget *SettingsDialog::buildSourcesPage()
@@ -423,6 +493,57 @@ bool SettingsDialog::validFields()
     return true;
 }
 
+// Switching to an existing profile must preserve its own backup and encoding preferences.
+std::optional<bool> SettingsDialog::selectClient()
+{
+    const auto root = m_path->text().trimmed();
+    const bool switching = !root.isEmpty() && root != m_controller->addonsRoot();
+    const auto previous = m_controller->profiles();
+    if (switching) {
+        if (auto result = m_controller->selectProfile(root); !result) {
+            QMessageBox::warning(this, tr("Settings"), result.error().message);
+            return std::nullopt;
+        }
+    }
+    const auto active = m_controller->profileId();
+    const auto found = std::ranges::find(previous, active, &Profile::id);
+    return found != previous.end() && !found->root.isEmpty();
+}
+
+std::optional<CatalogSettings::InvalidAuthors> SettingsDialog::authorPolicy(const CatalogSettings &config)
+{
+    // Resolve interactive validation before switching the profile, so answering
+    // "No" never leaves another profile active or partially reconfigured.
+    const auto policy = CatalogSettings::InvalidAuthors::Preserve;
+    const auto valid = m_controller->validatePreferences(config, policy);
+    if (valid || valid.error().kind != Error::Kind::Parse)
+        return policy;
+    const auto answer = QMessageBox::question(
+        this, tr("GitHub"),
+        tr("%1\nReplace the saved GitHub author list with the list shown in Sources?").arg(valid.error().message),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer != QMessageBox::Yes)
+        return std::nullopt;
+    return CatalogSettings::InvalidAuthors::Replace;
+}
+
+bool SettingsDialog::applyPreferences(const CatalogSettings &config, bool existingProfile,
+                                      CatalogSettings::InvalidAuthors policy)
+{
+    const auto previousRoot = m_controller->addonsRoot();
+    const auto mode = existingProfile ? m_controller->encodingMode() : m_addonEncoding->currentData().value<EncodingMode>();
+    const auto saved = m_controller->savePreferences(config, mode, policy);
+    if (saved)
+        return true;
+    QString message = saved.error().message;
+    if (m_controller->addonsRoot() != previousRoot) {
+        if (const auto reverted = m_controller->selectProfile(previousRoot); !reverted)
+            message += u'\n' + reverted.error().message;
+    }
+    QMessageBox::warning(this, tr("Settings"), message);
+    return false;
+}
+
 void SettingsDialog::apply()
 {
     if (!validFields())
@@ -433,21 +554,12 @@ void SettingsDialog::apply()
     const CatalogSettings config{.authors = authors, .host = m_gitlabHost->text().trimmed(),
                                  .nameSpace = m_gitlabNamespace->text().trimmed(),
                                  .branchPicker = m_branchPicker->isChecked(),};
-    const auto mode = m_addonEncoding->currentData().value<EncodingMode>();
-    auto saved = m_controller->savePreferences(config, mode);
-    if (!saved && saved.error().kind == Error::Kind::Parse) {
-        const auto answer = QMessageBox::question(
-            this, tr("GitHub"),
-            tr("%1\nReplace the saved GitHub author list with the list shown in Sources?").arg(saved.error().message),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (answer != QMessageBox::Yes)
-            return;
-        saved = m_controller->savePreferences(config, mode, CatalogSettings::InvalidAuthors::Replace);
-    }
-    if (!saved) {
-        QMessageBox::warning(this, tr("Settings"), saved.error().message);
+    const auto policy = authorPolicy(config);
+    if (!policy)
         return;
-    }
+    const auto existing = selectClient();
+    if (!existing || !applyPreferences(config, *existing, *policy))
+        return;
 
     if (m_autoUpdate->isChecked() != UpdateChecker::autoUpdateEnabled())
         m_controller->updater()->setAutoUpdateEnabled(m_autoUpdate->isChecked());
@@ -469,7 +581,16 @@ void SettingsDialog::apply()
     rc.remoteDir = m_remoteDir->text().trimmed();
     m_controller->setRemoteConfig(rc);
 
-    m_controller->setBackupRoot(m_backupPath->text().trimmed());
+    if (!*existing) {
+        const auto name = m_profileName->text().trimmed();
+        if (m_profileName->isModified() && !name.isEmpty()) {
+            if (auto result = m_controller->renameProfile(m_controller->profileId(), name); !result) {
+                QMessageBox::warning(this, tr("Settings"), result.error().message);
+                return;
+            }
+        }
+        m_controller->setBackupRoot(m_backupPath->text().trimmed());
+    }
     auto stored = m_controller->tokens()->setToken(Defaults::kGitHubHost,
                                                    m_githubToken->text().trimmed());
     if (stored && !m_gitlabHost->text().trimmed().isEmpty())
@@ -478,7 +599,6 @@ void SettingsDialog::apply()
     if (!stored)
         QMessageBox::warning(this, tr("Settings"),
                              tr("The access tokens could not be saved:\n%1").arg(stored.error().message));
-    m_controller->setAddonsRoot(m_path->text().trimmed()); // last — triggers a rescan
 
     // A language switch only takes effect on the next launch (the UI is built once
     // at startup). Offer to restart right away rather than make the user do it.

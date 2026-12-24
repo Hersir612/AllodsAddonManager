@@ -15,7 +15,7 @@ namespace aam::FsUtil {
 
 Result<void> swapInPlace(const QString &staging, const QString &target)
 {
-    return swapManyAtomic({{staging, target}});
+    return swapManyAtomic({FileSwap{.staging = staging, .target = target}});
 }
 
 namespace {
@@ -49,19 +49,38 @@ struct SwapEntry {
     return std::unexpected(std::move(error));
 }
 
+[[nodiscard]] Result<void> checkSwapTargets(const std::vector<FileSwap> &pairs)
+{
+    for (const auto &pair : pairs) {
+        if (QFileInfo(pair.target).isSymLink())
+            return std::unexpected(Error::io(QStringLiteral("refusing to replace symlink: %1").arg(pair.target)));
+    }
+    return {};
+}
+
+[[nodiscard]] Result<void> writeJournal(const Journal &journal, const QList<Error::SavedOriginal> &plan)
+{
+    if (!journal)
+        return {};
+    return journal(plan);
+}
 } // namespace
 
-Result<void> swapManyAtomic(const std::vector<std::pair<QString, QString>> &pairs,
-                            const std::function<Result<void>()> &finalize)
+Result<void> swapManyAtomic(const std::vector<FileSwap> &pairs,
+                            const std::function<Result<void>()> &finalize, const Journal &journal)
 {
     // Keep originals beside the targets so that all moves stay on one volume.
     // The scanner skips their generated, dot-prefixed directories.
+    if (const auto checked = checkSwapTargets(pairs); !checked)
+        return checked;
     std::vector<SwapEntry> done;
     done.reserve(pairs.size());
     std::map<QString, std::unique_ptr<QTemporaryDir>> asideDirs; // by the target's parent
 
-    for (const auto &[staging, target] : pairs) {
-        SwapEntry entry{.target = target, .original = std::nullopt};
+    QList<Error::SavedOriginal> plan;
+    for (const auto &pair : pairs) {
+        const auto target = QFileInfo(pair.target).absoluteFilePath();
+        QString aside;
         if (QFileInfo::exists(target)) {
             const QString parent = QFileInfo(target).absolutePath();
             auto &dir = asideDirs[parent];
@@ -69,14 +88,24 @@ Result<void> swapManyAtomic(const std::vector<std::pair<QString, QString>> &pair
                 dir = std::make_unique<QTemporaryDir>(parent + QStringLiteral("/.aam-swap-XXXXXX"));
             if (!dir->isValid())
                 return rollbackSwaps(done, Error::io(QStringLiteral("cannot move existing aside: %1").arg(target)));
-            QString aside = dir->filePath(QString::number(done.size()));
+            aside = dir->filePath(QString::number(plan.size()));
+        }
+        plan.append({.target = target, .savedAt = aside});
+    }
+    if (auto saved = writeJournal(journal, plan); !saved)
+        return saved;
+    for (const auto &swap : pairs) {
+        const auto &[target, aside] = plan.at(static_cast<qsizetype>(done.size()));
+        SwapEntry entry{.target = target, .original = std::nullopt};
+        if (!aside.isEmpty()) {
+            auto &dir = asideDirs.at(QFileInfo(target).absolutePath());
             if (!QDir().rename(target, aside))
                 return rollbackSwaps(done, Error::io(QStringLiteral("cannot move existing aside: %1").arg(target)));
-            entry.original = SwapEntry::Original{.directory = *dir, .path = std::move(aside)};
+            entry.original = SwapEntry::Original{.directory = *dir, .path = aside};
         }
-        entry.installed = QDir().rename(staging, target);
+        entry.installed = swap.staging.has_value() && QDir().rename(*swap.staging, swap.target);
         done.push_back(std::move(entry));
-        if (!done.back().installed)
+        if (swap.staging.has_value() && !done.back().installed)
             return rollbackSwaps(done, Error::io(QStringLiteral("cannot move into place: %1").arg(target)));
     }
     if (finalize) {

@@ -211,11 +211,7 @@ QCoro::Task<Result<void>> Installer::download(HttpRequest request, QString asset
 namespace {
 enum class Targeted { No, Yes };
 
-#ifdef Q_OS_WIN
-constexpr Qt::CaseSensitivity kPathCaseSensitivity = Qt::CaseInsensitive;
-#else
-constexpr Qt::CaseSensitivity kPathCaseSensitivity = Qt::CaseSensitive;
-#endif
+constexpr Qt::CaseSensitivity kPathCaseSensitivity = FsUtil::kPathCaseSensitivity;
 
 [[nodiscard]] bool sameInstallPath(const QString &left, const QString &right)
 {
@@ -225,7 +221,7 @@ constexpr Qt::CaseSensitivity kPathCaseSensitivity = Qt::CaseSensitive;
 [[nodiscard]] QString commitFolderName(const InstallRequest &req, const AddonRoot &root, const Database &db)
 {
     if (!req.target)
-        return root.name.toString();
+        return req.existingFolders.value(root.name.toString(), root.name.toString());
     if (req.target->folder)
         return req.target->folder->toString();
     if (const auto stored = db.get(req.target->name)) {
@@ -273,7 +269,7 @@ Result<InstallOutcome> Installer::commit(const InstallRequest &req, const Staged
         return std::unexpected(owners.error());
     const QString rootPath = QDir::cleanPath(req.addonsRoot);
     // Hold on to the original directories until SQLite commits the whole bundle.
-    std::vector<std::pair<QString, QString>> swaps;
+    std::vector<FsUtil::FileSwap> swaps;
     InstallOutcome outcome;
     for (const auto &[root, stagingDir] : staged) {
         InstalledAddon a;
@@ -295,22 +291,20 @@ Result<InstallOutcome> Installer::commit(const InstallRequest &req, const Staged
         report(InstallPhase::Finalizing, a.name, std::nullopt);
         // The staged tree lands in one folder: a targeted install's folder must
         // be a direct child of <Addons>, and no folder may belong to another DB row.
-        if (req.target && QDir::cleanPath(QFileInfo(a.path).absolutePath()) != rootPath)
+        if (!FolderName::parse(a.folderName) || QDir::cleanPath(QFileInfo(a.path).absolutePath()) != rootPath)
             return std::unexpected(Error::parse(QStringLiteral("invalid install folder: %1").arg(a.folderName)));
         if (const auto owned = applyFolderOwnership(*owners, a, req.target ? Targeted::Yes : Targeted::No); !owned)
             return std::unexpected(owned.error());
         const bool duplicateTarget = std::ranges::any_of(swaps, [&a](const auto &entry) {
-            return sameInstallPath(entry.second, a.path);
+            return sameInstallPath(entry.target, a.path);
         });
         if (duplicateTarget)
             return std::unexpected(
                 Error::parse(QStringLiteral("duplicate install folder in bundle: %1").arg(a.folderName)));
-        swaps.emplace_back(stagingDir, a.path);
+        swaps.push_back(FsUtil::FileSwap{.staging = stagingDir, .target = a.path});
         outcome.installed.push_back(std::move(a));
     }
-    if (const auto committed = FsUtil::swapManyAtomic(swaps, [this, &outcome] {
-            return m_db.upsertMany(outcome.installed);
-        }); !committed)
+    if (const auto committed = m_db.applyFiles(swaps, outcome.installed); !committed)
         return std::unexpected(committed.error());
     return outcome;
 }
@@ -318,6 +312,7 @@ Result<InstallOutcome> Installer::commit(const InstallRequest &req, const Staged
 QCoro::Task<Result<InstallOutcome>> Installer::install(
     InstallRequest req, ProgressFn onProgress, std::stop_token token)
 {
+    const auto profile = m_db.profileId();
     const Reporter report = [&onProgress](InstallPhase phase, const QString &subject, std::optional<int> percent) {
         if (onProgress)
             onProgress(InstallProgress{.phase = phase, .subject = subject, .percent = percent});
@@ -353,7 +348,12 @@ QCoro::Task<Result<InstallOutcome>> Installer::install(
         !downloaded)
         co_return std::unexpected(downloaded.error());
 
-    auto roots = ArchiveService::inspect(partPath, DeploymentPlan::filter(req.release.deployment));
+    const auto inspection = QtConcurrent::run([partPath, plan = req.release.deployment] {
+        return ArchiveService::inspect(partPath, DeploymentPlan::filter(plan));
+    });
+    auto roots = co_await qCoro(inspection).takeResult();
+    if (token.stop_requested())
+        co_return std::unexpected(Error::cancelled());
     if (!roots)
         co_return std::unexpected(roots.error());
 
@@ -425,6 +425,8 @@ QCoro::Task<Result<InstallOutcome>> Installer::install(
         co_return std::unexpected(Error::cancelled());
 
     // Back on the UI thread.
+    if (m_db.profileId() != profile)
+        co_return std::unexpected(Error::cancelled());
     co_return commit(req, *staged, report);
 }
 
@@ -434,8 +436,7 @@ Result<void> Installer::uninstall(const QString &name,
 {
     if (folder) {
         const QString target = addonsRoot + QLatin1Char('/') + folder->toString();
-        if (QFileInfo::exists(target) && !QDir(target).removeRecursively())
-            return std::unexpected(Error::io(QStringLiteral("cannot remove %1").arg(target)));
+        return m_db.applyFiles({FsUtil::FileSwap{.staging = std::nullopt, .target = target}}, {}, name);
     }
     return m_db.remove(name);
 }

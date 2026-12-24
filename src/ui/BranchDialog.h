@@ -2,7 +2,7 @@
 #pragma once
 
 #include "providers/GitLabProvider.h"
-#include "ui/BusyTracker.h"
+#include "application/OperationManager.h"
 
 #include <QDialog>
 #include <QMap>
@@ -26,7 +26,7 @@ namespace aam {
 class BranchDialog : public QDialog {
     Q_OBJECT
 public:
-    BranchDialog(GitLabProvider &provider, SourceRef source, BusyTracker *busy, QWidget *parent = nullptr);
+    BranchDialog(GitLabProvider &provider, SourceRef source, OperationManager *busy, QWidget *parent = nullptr);
     ~BranchDialog() override;
     BranchDialog(const BranchDialog &) = delete;
     BranchDialog &operator=(const BranchDialog &) = delete;
@@ -51,7 +51,7 @@ private:
     [[nodiscard]] SourceRef currentSource() const;
 
     GitLabProvider &m_provider;
-    BusyTracker *m_busy;
+    OperationManager *m_busy;
     SourceRef m_source;
     QRadioButton *m_release;
     QRadioButton *m_branch;

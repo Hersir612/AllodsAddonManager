@@ -1,30 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/InstallCoordinator.h"
 
-#include "core/AddonMatch.h"
+#include "application/InstallService.h"
 #include "core/Http.h"
 #include "core/ISourceProvider.h"
-#include "core/Version.h"
-#include "providers/Catalog.h"
 #include "providers/GitHubProvider.h"
 #include "providers/ProviderRegistry.h"
 #include "ui/AddonTableModel.h"
-#include "ui/BusyTracker.h"
+#include "application/OperationManager.h"
 
 #include <QFileInfo>
 #include <QPointer>
 #include <QScopeGuard>
 
-#include <algorithm>
 #include <optional>
-#include <ranges>
 #include <utility>
 #include <vector>
 
 namespace aam {
 
 InstallCoordinator::InstallCoordinator(IHttpClient &http, Database &db, ProviderRegistry &registry,
-                                       AddonTableModel *installed, BusyTracker *busy,
+                                       AddonTableModel *installed, OperationManager *busy,
                                        std::move_only_function<QString()> addonsRoot,
                                        std::move_only_function<TextEncoding()> localeEncoding, QObject *parent)
     : QObject(parent)
@@ -82,7 +78,7 @@ void InstallCoordinator::installOrUpdateRow(const QString &name, std::stop_token
     const auto *r = m_installed->findByName(name);
     if (!r)
         return;
-    if (r->phase == RowPhase::CheckError) {
+    if (r->operation.phase == RowPhase::CheckError) {
         checkForUpdates(std::move(token), Check::Manual, name);
         return;
     }
@@ -90,17 +86,7 @@ void InstallCoordinator::installOrUpdateRow(const QString &name, std::stop_token
         emit status(tr("%1 has no known source — add it by URL").arg(name));
         return;
     }
-    if (const auto retry = retryChoiceFor(name, r->source())) {
-        // The last explicit branch choice for this row failed: retry replays it
-        // exactly (same ref, same validated preview), not the old tracked release.
-        // doInstall's parameters are by value: arguments are copied into its frame now.
-        QCoro::connect(doInstall(retry->ref, name, std::move(token), {}, retry->preview),
-                       this, [](Outcome) {});
-        return;
-    }
-    // A fresh install of the tracked source supersedes a stale remembered choice.
-    m_pendingRetry.remove(name);
-    QCoro::connect(doInstall(r->source(), name, std::move(token)), this, [](Outcome) {});
+    reinstallRow(name, std::move(token));
 }
 
 void InstallCoordinator::reinstallRow(const QString &name, std::stop_token token)
@@ -108,14 +94,11 @@ void InstallCoordinator::reinstallRow(const QString &name, std::stop_token token
     const auto *r = m_installed->findByName(name);
     if (!r)
         return;
-    if (const auto retry = retryChoiceFor(name, r->source())) {
-        // Reinstall of a row whose explicit branch choice failed replays the
-        // remembered choice, never the old tracked release.
-        QCoro::connect(doInstall(retry->ref, name, std::move(token), {}, retry->preview),
-                       this, [](Outcome) {});
-        return;
-    }
-    QCoro::connect(doInstall(r->source(), name, std::move(token)), this, [](Outcome) {});
+    const auto retry = m_retries.lookup({.name = name, .ref = r->source(), .path = r->installed.path});
+    if (retry)
+        QCoro::connect(doInstall(retry->ref, name, std::move(token), Scope::Single, {}, retry->preview), this, [](Outcome) {});
+    else
+        QCoro::connect(doInstall(r->source(), name, std::move(token)), this, [](Outcome) {});
 }
 
 void InstallCoordinator::install(SourceRef ref, std::stop_token token, QString name, std::optional<ReleaseInfo> preview)
@@ -123,8 +106,8 @@ void InstallCoordinator::install(SourceRef ref, std::stop_token token, QString n
     if (preview && !name.isEmpty())
         // A new explicit choice (from the branch dialog) replaces a
         // remembered retry; cancelling it must not resurrect the old one.
-        m_pendingRetry.remove(name);
-    QCoro::connect(doInstall(std::move(ref), std::move(name), std::move(token), {}, std::move(preview)), this, [](Outcome) {});
+        m_retries.forget(name);
+    QCoro::connect(doInstall(std::move(ref), std::move(name), std::move(token), Scope::Single, {}, std::move(preview)), this, [](Outcome) {});
 }
 
 void InstallCoordinator::addByUrl(const QString &input, std::stop_token token)
@@ -140,81 +123,36 @@ void InstallCoordinator::removeAddon(const QString &name)
     // The row is keyed by the manifest name; the folder on disk may be called
     // something else (a hand-installed "Foo-main"), so delete what the scan found.
     std::optional<FolderName> folder;
-    if (!row->path.isEmpty()) {
-        folder = FolderName::parse(QFileInfo(row->path).fileName());
+    if (!row->installed.path.isEmpty()) {
+        folder = FolderName::parse(QFileInfo(row->installed.path).fileName());
         if (!folder) {
             emit status(tr("Cannot remove %1: unexpected folder name").arg(name));
             return;
         }
     }
-    const auto e = m_installer.uninstall(name, folder, m_addonsRoot());
+    const QStringList keys{QStringLiteral("remove")};
+    if (!m_busy->acquire(keys))
+        return;
+    const auto unlock = qScopeGuard([manager = QPointer(m_busy), keys] {
+        if (manager)
+            manager->release(keys);
+    });
+    const auto root = m_addonsRoot();
+    const BusyScope guard(m_busy);
+    const auto e = m_installer.uninstall(name, folder, root);
     emit status(e ? tr("Removed %1").arg(name) : e.error().message);
+    if (!e && e.error().kind == Error::Kind::RecoveryRequired)
+        emit recoveryRequired(e.error());
     emit needsRescan();
 }
 
 namespace {
-// Dependency project → commit SHA, from a resolved deployment plan. The main
-// addon's own commit is DeploymentPlan::revision, kept separately.
-[[nodiscard]] Revisions dependencyRevisions(const DeploymentPlan &plan)
-{
-    Revisions revisions;
-    for (const auto &[project, dep] : plan.dependencies.asKeyValueRange())
-        revisions.insert(project, dep.revision);
-    return revisions;
-}
-
-[[nodiscard]] Result<QSet<QString>> conflictingFolders(const AddonTableModel &model, const SourceRef &ref)
-{
-    QSet<QString> folders;
-    const auto repo = AddonMatch::normalizeName(ref.repo);
-    for (const auto &row : model.rows()) {
-        if (!row.ambiguous)
-            continue;
-        if (row.sources.contains(ref) || (!repo.isEmpty() && repo == AddonMatch::normalizeName(row.name)))
-            return std::unexpected(Error::io(
-                InstallCoordinator::tr("Cannot identify %1 uniquely. Refresh the addon list.").arg(row.name)));
-        // A bundle can also introduce a third copy under the manifest name.
-        folders.insert(row.name.toCaseFolded());
-        folders.insert(QFileInfo(row.path).fileName().toCaseFolded());
-    }
-    return folders;
-}
-
-[[nodiscard]] std::optional<InstallTarget> rowInstallTarget(const AddonTableModel *model, const QString &rowName)
-{
-    if (rowName.isEmpty())
-        return std::nullopt;
-    // A row install writes into the row's actual folder and keeps its DB key;
-    // a brand-new catalog/URL install stays standalone (target unset).
-    const auto *row = model->findByName(rowName);
-    if (!row)
-        return std::nullopt;
-    std::optional<FolderName> folder;
-    if (!row->path.isEmpty())
-        folder = FolderName::parse(QFileInfo(row->path).fileName());
-    return InstallTarget{.name = row->name, .folder = folder};
-}
-
-[[nodiscard]] QString targetFolderKey(const std::optional<InstallTarget> &target)
-{
-    if (!target)
-        return {};
-    return (target->folder ? target->folder->toString() : target->name).toCaseFolded();
-}
-
-[[nodiscard]] bool folderBusy(const QString &folderKey, const QSet<QString> &busyFolders, int unknownCount)
-{
-    if (folderKey.isEmpty())
-        return unknownCount > 0 || !busyFolders.isEmpty();
-    return busyFolders.contains(folderKey) || unknownCount > 0;
-}
-
 void restoreCheckPhase(AddonRow &row)
 {
-    if (row.latestVersion.isEmpty())
-        row.phase = RowPhase::Idle;
+    if (row.update.latestVersion.isEmpty())
+        row.operation.phase = RowPhase::Idle;
     else
-        row.phase = row.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
+        row.operation.phase = row.update.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
 }
 
 void clearCheckingRows(AddonTableModel &model)
@@ -222,8 +160,8 @@ void clearCheckingRows(AddonTableModel &model)
     auto rows = model.rows();
     bool changed = false;
     for (auto &row : rows) {
-        if (row.checking) {
-            row.checking = false;
+        if (row.operation.checking) {
+            row.operation.checking = false;
             changed = true;
         }
     }
@@ -233,26 +171,15 @@ void clearCheckingRows(AddonTableModel &model)
 
 void retainSources(AddonRow &row, const QStringList &authors)
 {
-    // The first managed source is the database binding, even when its author
-    // is no longer browsed. Only inferred GitHub alternatives can disappear.
-    SourceList retained;
-    for (const auto &source : row.sources.all()) {
-        if ((row.managed && retained.isEmpty()) || source.ref.type != SourceType::GitHub
-            || authors.contains(source.ref.owner, Qt::CaseInsensitive))
-            retained.add(source);
-    }
-
-    const bool same = retained.activate(row.source());
+    const bool same = row.sources.retainAuthors(row.installed, authors);
     if (!same) {
-        row.sourceChosen = false;
-        if (!row.managed && retained.size() > 1)
-            retained.clearChoice();
-        row.latestVersion = retained.active() ? retained.active()->version : QString();
-        row.hasUpdate = isNewerVersion(row.installedVersion, row.latestVersion);
-        row.message.clear();
+        row.selection.sourceChosen = false;
+        const auto *active = row.sources.active();
+        row.update.latestVersion = active ? active->version : QString();
+        row.update.hasUpdate = row.updateAvailable();
+        row.operation.message.clear();
     }
-    row.sources = std::move(retained);
-    row.checking = false;
+    row.operation.checking = false;
     if (!same && !row.missing)
         restoreCheckPhase(row);
 }
@@ -261,21 +188,14 @@ void addMatches(AddonRow &row, const std::vector<AddonInfo> &matches, const std:
 {
     // Keep the database binding or explicit picker choice. Never make
     // the first of several equally likely repositories an update target.
-    if (!row.managed && !row.sourceChosen) {
+    if (!row.installed.managed && !row.selection.sourceChosen) {
         row.sources = {};
-        row.latestVersion.clear();
-        row.hasUpdate = false;
-        row.phase = RowPhase::Idle;
-        row.message.clear();
+        row.update.latestVersion.clear();
+        row.update.hasUpdate = false;
+        row.operation.phase = RowPhase::Idle;
+        row.operation.message.clear();
     }
-    const bool ambiguous = row.sources.isEmpty()
-        && (matches.size() > 1 || (matches.empty() && alternatives.size() > 1));
-    for (const auto *offers : {&matches, &alternatives})
-        for (const auto &offer : *offers)
-            row.sources.add({.ref = offer.sourceRef, .version = offer.latestVersion,
-                             .prerelease = offer.prerelease, .versionOrigin = offer.versionOrigin,});
-    if (ambiguous)
-        row.sources.clearChoice();
+    row.sources.addMatches(matches, alternatives);
 }
 
 [[nodiscard]] QString checkMessage(const QStringList &warnings, const QString &fallback)
@@ -296,70 +216,40 @@ void InstallCoordinator::authorsChanged(const QStringList &authors)
 QCoro::Task<QStringList> InstallCoordinator::reconcileSources(std::stop_token token)
 {
     const QPointer<InstallCoordinator> self(this);
-    struct Pending {
-        QString name, path, author;
-    };
-    std::vector<Pending> pending;
-    QSet<QString> names;
+    QList<InstalledAddon> pending;
     for (const auto &row : m_installed->rows()) {
-        if (row.missing || row.ambiguous)
-            continue;
-        const QString folder = QFileInfo(row.path).fileName();
-        pending.push_back({.name = row.name, .path = row.path, .author = row.author});
-        if (!row.managed) {
-            names.insert(AddonMatch::normalizeName(row.name));
-            names.insert(AddonMatch::normalizeName(folder));
+        if (!row.missing && !row.ambiguous)
+            pending.append(row.installed);
+    }
+    const auto apply = [self](const InstalledAddon &item, const auto &matches, const auto &alternatives) {
+        if (self) {
+            self->m_installed->updateRow(item.name, [&](AddonRow &row) {
+                if (!row.missing && row.installed.path == item.path)
+                    addMatches(row, matches, alternatives);
+            });
         }
-    }
-    QStringList warnings;
-    if (pending.empty())
-        co_return warnings;
-
-    auto alloder = m_registry.forType(SourceType::Alloder)->search({}, token);
-    auto &github = m_registry.github();
-    if (!names.isEmpty())
-        warnings = warningMessages(co_await github.refresh(token, names));
-    const auto catalog = co_await alloder;
-    if (!self || token.stop_requested())
-        co_return warnings;
-    const auto selected = github.catalog();
-    for (const auto &p : pending) {
-        if (!self || token.stop_requested())
-            break;
-        const QString folder = QFileInfo(p.path).fileName();
-        const auto matches = AddonMatch::candidates(p.name, folder, p.author, selected);
-        const auto alternatives = catalog ? AddonMatch::candidates(p.name, folder, p.author, *catalog)
-                                          : std::vector<AddonInfo>{};
-        m_installed->updateRow(p.name, [&](AddonRow &row) {
-            if (row.missing || row.path != p.path)
-                return;
-            addMatches(row, matches, alternatives);
-        });
-    }
-    co_return warnings;
+    };
+    co_return co_await UpdateService::discover(&m_registry, std::move(pending), token, apply);
 }
 
 void InstallCoordinator::applyCheckResult(const Target &item, const Result<ReleaseInfo> &latest, QStringList &warnings)
 {
     const auto *current = m_installed->findByName(item.name);
-    if (!current || current->path != item.path || current->missing)
+    if (!current || current->installed.path != item.path || current->missing)
         return;
     if (!latest) {
         warnings << item.name + QStringLiteral(" · ") + latest.error().message;
         m_installed->updateRow(item.name, [&item, &latest](AddonRow &r) {
             if (r.source() != item.ref)
                 return;
-            r.checking = false;
-            r.phase = RowPhase::CheckError;
-            r.hasUpdate = false;
-            r.message = latest.error().message;
+            r.operation.checking = false;
+            r.operation.phase = RowPhase::CheckError;
+            r.update.hasUpdate = false;
+            r.operation.message = latest.error().message;
         });
         return;
     }
-    const RowSource checked{.ref = item.ref, .version = latest->version, .prerelease = latest->prerelease,
-                            .revisions = latest->deployment && !latest->deployment->dependencies.isEmpty()
-                                ? std::optional(dependencyRevisions(*latest->deployment)) : std::nullopt,
-                            .revision = latest->deployment ? latest->deployment->revision : QString(),};
+    const auto checked = UpdateService::checkedOffer(item.ref, *latest);
     const QPointer<InstallCoordinator> self(this);
     m_installed->updateRow(item.name, [&checked](AddonRow &r) {
         // Remembered for the source that was asked. The user may have switched
@@ -370,11 +260,11 @@ void InstallCoordinator::applyCheckResult(const Target &item, const Result<Relea
         r.sources.add(checked);
         if (r.source() != checked.ref)
             return;
-        r.checking = false;
-        r.message.clear();
-        r.latestVersion = checked.version;
-        r.hasUpdate = r.updateAvailable();
-        r.phase = r.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
+        r.operation.checking = false;
+        r.operation.message.clear();
+        r.update.latestVersion = checked.version;
+        r.update.hasUpdate = r.updateAvailable();
+        r.operation.phase = r.update.hasUpdate ? RowPhase::UpdateAvailable : RowPhase::UpToDate;
     });
     if (self)
         emit releaseChecked(checked, latest->publishedAt);
@@ -384,8 +274,12 @@ std::vector<InstallCoordinator::Target> InstallCoordinator::rowsToCheck(const st
 {
     std::vector<Target> items;
     for (const AddonRow &r : m_installed->rows()) {
-        if (!r.ambiguous && r.source().isValid() && !r.missing && (!name || *name == r.name))
-            items.push_back({.name = r.name, .ref = r.source(), .path = r.path});
+        if (!r.ambiguous && r.source().isValid() && !r.missing && (!name || *name == r.installed.name))
+            items.push_back({
+                .name = r.installed.name,
+                .ref = r.source(),
+                .path = r.installed.path,
+            });
     }
     return items;
 }
@@ -422,47 +316,17 @@ QCoro::Task<void> InstallCoordinator::doCheckForUpdates(std::stop_token global, 
     }
 
     for (const auto &it : items)
-        m_installed->updateRow(it.name, [](AddonRow &r) { r.checking = true; });
+        m_installed->updateRow(it.name, [](AddonRow &r) { r.operation.checking = true; });
 
-    warnings += co_await checkTargets(std::move(items), token, since);
+    const auto checked = [self, &warnings](const Target &item, const Result<ReleaseInfo> &latest) {
+        if (self)
+            self->applyCheckResult(item, latest, warnings);
+    };
+    co_await UpdateService::check(&m_registry, std::move(items), token, since, checked);
     if (self && !token.stop_requested()) {
         warnings.removeDuplicates();
         emit status(checkMessage(warnings, tr("Update check complete")));
     }
-}
-
-QCoro::Task<QStringList> InstallCoordinator::checkTargets(std::vector<Target> items, std::stop_token token,
-                                                           std::chrono::steady_clock::time_point since)
-{
-    const QPointer<InstallCoordinator> self(this);
-    QStringList warnings;
-    // Bounded concurrency: a batch of requests is started together and awaited
-    // in order before the next batch begins.
-    constexpr int kBatchSize = 4;
-    using Fetch = QCoro::Task<Result<ReleaseInfo>>;
-    for (const auto batch : items | std::views::chunk(kBatchSize)) {
-        if (!self || token.stop_requested())
-            break;
-        // One slot per item of the batch; empty where the source has no provider
-        // (a row restored from a database written by a build that knew more).
-        std::vector<std::optional<Fetch>> fetches;
-        for (const Target &item : batch) {
-            if (item.ref.type == SourceType::GitHub) {
-                fetches.emplace_back(m_registry.github().fetchLatestSince(item.ref, token, since));
-                continue;
-            }
-            ISourceProvider *provider = m_registry.forType(item.ref.type);
-            fetches.emplace_back(provider ? std::optional(provider->fetchLatest(item.ref, token)) : std::nullopt);
-        }
-        for (auto &&[item, fetch] : std::views::zip(batch, fetches)) {
-            Result<ReleaseInfo> latest = std::unexpected(Error::notFound(tr("No provider for this source")));
-            if (fetch)
-                latest = co_await *fetch;
-            if (self && !token.stop_requested())
-                applyCheckResult(item, latest, warnings);
-        }
-    }
-    co_return warnings;
 }
 
 void InstallCoordinator::showProgress(const QString &rowName, const QString &batchLabel,
@@ -471,24 +335,24 @@ void InstallCoordinator::showProgress(const QString &rowName, const QString &bat
     const QString text = progressText(progress);
     // No such row (an install from Browse or by URL) is simply nothing to update.
     m_installed->updateRow(rowName, [&progress, &text](AddonRow &r) {
-        r.phase = progress.phase == InstallPhase::Downloading ? RowPhase::Downloading : RowPhase::Installing;
-        r.message = text;
-        r.percent = progress.percent;
+        r.operation.phase = progress.phase == InstallPhase::Downloading ? RowPhase::Downloading : RowPhase::Installing;
+        r.operation.message = text;
+        r.operation.percent = progress.percent;
     });
     emit progressStatus(batchLabel + (progress.percent ? QStringLiteral("%1 %2%").arg(text).arg(*progress.percent) : text));
 }
 
-InstallCoordinator::Outcome InstallCoordinator::reportFailure(const QString &rowName, const Error &error)
+InstallCoordinator::Outcome InstallCoordinator::reportFailure(const QString &rowName, const Error &error, Scope scope)
 {
     if (error.kind == Error::Kind::Cancelled) {
-        if (!rowName.isEmpty())
+        if (scope == Scope::Single && !rowName.isEmpty())
             emit needsRescan(); // reset the row to its on-disk state
         emit status(tr("Cancelled"));
         return Outcome::Cancelled;
     }
     m_installed->updateRow(rowName, [&error](AddonRow &r) {
-        r.phase = RowPhase::Error;
-        r.message = error.message;
+        r.operation.phase = RowPhase::Error;
+        r.operation.message = error.message;
     });
     emit status(error.message);
     if (error.kind == Error::Kind::RecoveryRequired)
@@ -497,165 +361,93 @@ InstallCoordinator::Outcome InstallCoordinator::reportFailure(const QString &row
 }
 
 QCoro::Task<InstallCoordinator::Outcome> InstallCoordinator::doInstall(SourceRef ref, QString rowName, std::stop_token token,
-                                                QString batchLabel, std::optional<ReleaseInfo> preview)
+                                                Scope scope, QString batchLabel, std::optional<ReleaseInfo> preview)
 {
-    const QPointer<InstallCoordinator> self(this);
-    const BusyScope guard(m_busy);
-    const ISourceProvider *p = m_registry.forType(ref.type);
+    auto *p = m_registry.forType(ref.type);
     if (!p) {
         emit status(tr("No provider for this source"));
         co_return Outcome::Failed;
-    }
-    // One install per addon at a time. The row's button hides while it is busy,
-    // but the context menu, Update All and Update Selected can all name the same
-    // addon again; two installs of it would stage into each other.
-    // An install is known by its source and, when started from a row, by the
-    // row's name too — so the same addon started from Browse (by source) and
-    // from Installed (by row) meet on the source.
-    auto project = ref;
-    project.branch.clear();
-    QStringList keys{QStringLiteral("source:") + project.displayId()};
-    if (!rowName.isEmpty())
-        keys << QStringLiteral("row:") + rowName;
-    const QString label = rowName.isEmpty() ? ref.displayId() : rowName;
-    if (std::ranges::any_of(keys, [this](const QString &key) { return m_inFlight.contains(key); })) {
-        emit status(tr("%1 is already being installed").arg(label));
-        co_return Outcome::Skipped;
     }
     InstallRequest request;
     request.addonsRoot = m_addonsRoot();
     request.localeEncoding = m_localeEncoding();
     request.ref = ref;
-    request.target = rowInstallTarget(m_installed, rowName);
-    // An install that addresses an installed row knows its destination folder
-    // up front (an empty folderKey means destination not yet known); two known
-    // folders never overlap and unknown-destination installs serialize.
-    const QString folderKey = targetFolderKey(request.target);
-    if (folderBusy(folderKey, m_busyFolders, m_unknownTargetInstalls)) {
+    if (const auto planned = InstallService::plan(request, m_installed->inventory(), rowName.isEmpty() ? std::nullopt : std::optional<QString>(rowName)); !planned) {
+        emit status(planned.error().message);
+        co_return Outcome::Failed;
+    }
+    // Release the reservation before busyChanged(false) enables profile switching.
+    std::optional<BusyScope> guard;
+    const InstallService::Reservation reservation(*m_busy, request);
+    if (!reservation.acquired()) {
+        const auto label = rowName.isEmpty() ? ref.displayId() : rowName;
         emit status(tr("%1 was skipped: another install is still running").arg(label));
         co_return Outcome::Skipped;
     }
-    if (folderKey.isEmpty())
-        ++m_unknownTargetInstalls;
-    else
-        m_busyFolders.insert(folderKey);
-    for (const QString &key : std::as_const(keys))
-        m_inFlight.insert(key);
-    const auto unlock = qScopeGuard([self, keys, folderKey] {
-        if (self)
-            self->releaseInstallLocks(keys, folderKey);
-    });
-    request.buildDownload = [p](const SourceRef &r, const AssetInfo &a) { return p->buildDownload(r, a); };
-    auto conflicts = conflictingFolders(*m_installed, ref);
-    if (!conflicts) {
-        emit status(conflicts.error().message);
-        co_return Outcome::Failed;
-    }
-    request.conflictingFolders = std::move(*conflicts);
-    co_return co_await runPreparedInstall(std::move(request), std::move(ref), std::move(rowName), std::move(batchLabel),
-                                          std::move(preview), token);
-}
 
-void InstallCoordinator::releaseInstallLocks(const QStringList &keys, const QString &folderKey)
-{
-    for (const QString &key : keys)
-        m_inFlight.remove(key);
-    if (folderKey.isEmpty())
-        --m_unknownTargetInstalls;
-    else
-        m_busyFolders.remove(folderKey);
-}
-
-void InstallCoordinator::noteInstallResult(const QString &rowName, const SourceRef &ref,
-                                           const std::optional<ReleaseInfo> &preview, Outcome result)
-{
-    // A failure with a preview remembers the exact choice for retry; success
-    // and cancellation clear any remembered choice. Skips never get here.
-    if (rowName.isEmpty())
-        return;
-    if (result == Outcome::Failed && preview) {
-        const auto *row = m_installed->findByName(rowName);
-        m_pendingRetry.insert(rowName,
-                              RetryRecord{.choice = InstallChoice{.ref = ref, .preview = *preview}, .rowName = rowName,
-                                          .rowSource = row ? row->source() : ref,});
-    } else if (result == Outcome::Updated || result == Outcome::Cancelled) {
-        m_pendingRetry.remove(rowName);
-    }
-}
-
-std::optional<InstallChoice> InstallCoordinator::retryChoiceFor(const QString &name, const SourceRef &rowSource)
-{
-    const auto it = m_pendingRetry.find(name);
-    if (it == m_pendingRetry.end())
-        return std::nullopt;
-    if (it->rowSource != rowSource) {
-        m_pendingRetry.erase(it);
-        return std::nullopt;
-    }
-    return it->choice;
-}
-
-QCoro::Task<InstallCoordinator::Outcome> InstallCoordinator::runPreparedInstall(
-    InstallRequest request, SourceRef ref, QString rowName, QString batchLabel,
-    std::optional<ReleaseInfo> preview, std::stop_token token)
-{
     const QPointer<InstallCoordinator> self(this);
-    ISourceProvider *p = m_registry.forType(ref.type);
-    // The installer's own coroutine needs a live object until the worker has
-    // stopped. Its two borrowed services belong to the controller.
-    auto installer = m_installer;
+    const auto *current = m_installed->findByName(rowName);
+    const Target original{.name = rowName, .ref = current ? current->source() : ref,
+                          .path = current ? current->installed.path : QString(),};
+    guard.emplace(m_busy);
+    if (!self)
+        co_return Outcome::Cancelled;
     const std::stop_source stop;
     const auto cancel = [stop] { stop.request_stop(); };
     const std::stop_callback onDestroy(m_lifetime.get_token(), cancel);
     const std::stop_callback onCancel(token, cancel);
     m_installed->updateRow(rowName, [](AddonRow &r) {
-        r.checking = false;
-        r.phase = RowPhase::Downloading;
-        r.percent = 0;
+        r.operation.checking = false;
+        r.operation.phase = RowPhase::Downloading;
+        r.operation.percent = 0;
     });
 
-    Outcome result = Outcome::Skipped;
-    const auto rememberChoice = qScopeGuard([self, rowName, ref, preview, &result] {
-        if (self)
-            self->noteInstallResult(rowName, ref, preview, result);
-    });
-
-    Result<ReleaseInfo> release;
-    if (preview)
-        release = std::move(*preview);
-    else
-        release = co_await p->fetchLatest(ref, stop.get_token());
     if (!self)
         co_return Outcome::Cancelled;
-    if (stop.stop_requested() || !release) {
-        result = reportFailure(rowName, stop.stop_requested() ? Error::cancelled() : release.error());
-        co_return result;
-    }
-
-    request.release = *release;
-    const auto outcome = co_await installer.install(
-        std::move(request),
-        [self, rowName, batchLabel](const InstallProgress &progress) {
-            if (self)
-                self->showProgress(rowName, batchLabel, progress);
-        },
-        stop.get_token());
+    InstallService::Events events;
+    events.progress = [self, rowName, batchLabel](const InstallProgress &progress) {
+        if (self)
+            self->showProgress(rowName, batchLabel, progress);
+    };
+    const auto outcome = co_await InstallService::execute(m_installer, p, std::move(request), preview,
+                                                         std::move(events), stop.get_token());
     if (!self)
         co_return Outcome::Cancelled;
     if (!outcome) {
-        result = reportFailure(rowName, outcome.error());
+        const auto result = reportFailure(rowName, outcome.error().error, scope);
+        if (self)
+            m_retries.record(original, ref, preview, result);
         co_return result;
     }
 
+    m_retries.record(original, ref, preview, Outcome::Updated);
     QStringList installed;
     for (const auto &a : outcome->installed)
         installed << a.name + QLatin1Char(' ') + a.trackedVersion;
     emit status(batchLabel + tr("Installed %1").arg(installed.join(QStringLiteral(", "))));
     if (ref.type == SourceType::GitLab)
         emit gitLabInstalled(*outcome);
-    emit needsRescan();
-    result = Outcome::Updated;
-    co_return result; // refresh provenance + versions
+    if (scope == Scope::Single) {
+        emit needsRescan();
+    } else {
+        for (const auto &addon : outcome->installed) {
+            m_installed->updateRow(addon.name, [&addon](AddonRow &row) {
+                row.installed = addon;
+                row.selection.selected = false;
+                row.update.hasUpdate = false;
+                row.operation.phase = RowPhase::UpToDate;
+                row.operation.percent.reset();
+                row.operation.message.clear();
+            });
+        }
+    }
+    co_return Outcome::Updated;
+}
+
+void InstallCoordinator::resetProfile()
+{
+    m_checkStop.request_stop();
+    m_retries.clear();
 }
 
 QCoro::Task<void> InstallCoordinator::doUpdate(std::optional<QStringList> names, std::stop_token token)
@@ -663,41 +455,30 @@ QCoro::Task<void> InstallCoordinator::doUpdate(std::optional<QStringList> names,
     const QPointer<InstallCoordinator> self(this);
     std::vector<Target> targets;
     for (const auto &row : m_installed->rows()) {
-        if (!row.ambiguous && row.hasUpdate && !row.missing && row.source().isValid() && (!names || names->contains(row.name)))
-            targets.push_back({.name = row.name, .ref = row.source(), .path = row.path});
+        if (!row.ambiguous && row.update.hasUpdate && !row.missing && row.source().isValid())
+            targets.push_back({
+                .name = row.installed.name,
+                .ref = row.source(),
+                .path = row.installed.path,
+            });
     }
     const BusyScope guard(m_busy);
-    const auto total = static_cast<qsizetype>(targets.size());
-    qsizetype skipped = names ? names->size() - total : 0;
-    qsizetype updated = 0;
-    qsizetype failed = 0;
-    qsizetype cancelled = 0;
-    for (const auto &[position, target] : std::views::enumerate(targets)) {
-        const auto index = static_cast<qsizetype>(position);
-        if (token.stop_requested()) {
-            cancelled += total - index;
-            break;
-        }
-        const auto *row = m_installed->findByName(target.name);
-        if (!row || row->path != target.path || !row->hasUpdate || row->source() != target.ref) {
-            ++skipped;
-            continue;
-        }
-        const auto result = co_await doInstall(target.ref, target.name, token, tr("[%1/%2] ").arg(index + 1).arg(total));
+    const auto start = [self, token](const Target &target, qsizetype position, qsizetype total)
+        -> std::optional<QCoro::Task<Outcome>> {
         if (!self)
-            co_return;
-        switch (result) {
-        case Outcome::Updated:
-            ++updated;
-            m_installed->updateRow(target.name, [](AddonRow &r) { r.selected = false; });
-            break;
-        case Outcome::Failed: ++failed; break;
-        case Outcome::Skipped: ++skipped; break;
-        case Outcome::Cancelled: ++cancelled; break;
-        }
-    }
+            return std::nullopt;
+        const auto *row = self->m_installed->findByName(target.name);
+        if (!row || row->missing || row->installed.path != target.path || !row->update.hasUpdate || row->source() != target.ref)
+            return std::nullopt;
+        return self->doInstall(target.ref, target.name, token, Scope::Batch, tr("[%1/%2] ").arg(position).arg(total));
+    };
+    const auto result = co_await InstallService::updateBatch(std::move(targets), std::move(names), token, start);
+    if (!self)
+        co_return;
+    if (result.needsRescan())
+        emit needsRescan();
     emit status(tr("Updated %1 · skipped %2 · failed %3 · cancelled %4")
-                    .arg(updated).arg(skipped).arg(failed).arg(cancelled));
+                    .arg(result.updated).arg(result.skipped).arg(result.failed).arg(result.cancelled));
 }
 
 QCoro::Task<void> InstallCoordinator::doAddByUrl(QString input, std::stop_token token)

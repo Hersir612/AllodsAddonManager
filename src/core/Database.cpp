@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QLockFile>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -17,6 +18,7 @@
 #include <utility>
 
 namespace aam {
+using namespace Qt::StringLiterals;
 
 namespace {
 // Each Database gets a QSqlDatabase connection name of its own.
@@ -106,6 +108,16 @@ Error sqlError(QLatin1StringView what, const QSqlQuery &q)
     return Error::io(QStringLiteral("database: %1 failed: %2").arg(what, q.lastError().text()));
 }
 
+// Only these keys are scoped to a client. Column names never come from user input.
+QString profileColumn(const QString &key)
+{
+    if (key == u"addonsRoot")
+        return u"root"_s;
+    if (key == u"autoAddonEncoding" || key == u"cp1251" || key == u"backupRoot")
+        return key;
+    return {};
+}
+
 Error notOpen()
 {
     return Error::io(QStringLiteral("the addon database is not open"));
@@ -150,7 +162,7 @@ Error notOpen()
         // SQLite may have rolled back automatically. Reopen so a failed
         // explicit rollback cannot leave a transaction open for the next operation.
         db.close();
-        if (!db.open()) {
+        if (!db.open() || !QSqlQuery(db).exec(QStringLiteral("PRAGMA foreign_keys=ON"))) {
             error.message += QStringLiteral("\nCannot reopen the addon database: %1").arg(db.lastError().text());
             db = QSqlDatabase();
             QSqlDatabase::removeDatabase(connName);
@@ -168,6 +180,7 @@ Database::Database()
 
 Database::~Database()
 {
+    m_fileLock.reset();
     if (m_open) {
         QSqlDatabase::database(m_connName).close();
         QSqlDatabase::removeDatabase(m_connName);
@@ -183,25 +196,7 @@ Result<void> Database::open(const QString &dbPath)
         result = std::unexpected(
             Error::io(QStringLiteral("cannot open the addon database %1: %2").arg(dbPath, d.lastError().text())));
     } else {
-        QSqlQuery q(d);
-        q.exec(QStringLiteral("PRAGMA journal_mode=WAL"));
-        // `pinned` and `source_type` are columns of earlier versions; they are
-        // kept so an older build can still read a database this one has written.
-        const bool ok = q.exec(QStringLiteral(
-                            "CREATE TABLE IF NOT EXISTS addons ("
-                            " name TEXT PRIMARY KEY,"
-                            " folder_name TEXT,"
-                            " source_type TEXT,"
-                            " source_ref TEXT,"
-                            " tracked_version TEXT,"
-                            " install_path TEXT,"
-                            " pinned INTEGER DEFAULT 0,"
-                            " installed_at TEXT,"
-                            " updated_at TEXT)"))
-            && q.exec(QStringLiteral(
-                   "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"));
-        if (!ok)
-            result = std::unexpected(sqlError(QLatin1StringView("schema creation"), q));
+        result = initializeSchema();
     }
     m_open = result.has_value();
     if (!m_open) {
@@ -221,14 +216,15 @@ Result<void> Database::upsert(const InstalledAddon &a)
     QSqlQuery q(QSqlDatabase::database(m_connName));
     q.prepare(QStringLiteral(
         "INSERT INTO addons"
-        " (name, folder_name, source_type, source_ref, tracked_version,"
+        " (profile_id, name, folder_name, source_type, source_ref, tracked_version,"
         "  install_path, installed_at, updated_at)"
-        " VALUES (?,?,?,?,?,?,?,?)"
-        " ON CONFLICT(name) DO UPDATE SET"
+        " VALUES (?,?,?,?,?,?,?,?,?)"
+        " ON CONFLICT(profile_id, name) DO UPDATE SET"
         "  folder_name=excluded.folder_name, source_type=excluded.source_type,"
         "  source_ref=excluded.source_ref, tracked_version=excluded.tracked_version,"
         "  install_path=excluded.install_path, updated_at=excluded.updated_at"));
     const QString now = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    q.addBindValue(m_profile);
     q.addBindValue(a.name);
     q.addBindValue(a.folderName);
     q.addBindValue(sourceTypeName(a.sourceRef.type));
@@ -249,6 +245,12 @@ Result<void> Database::upsert(const InstalledAddon &a)
 
 Result<void> Database::upsertMany(std::span<const InstalledAddon> addons)
 {
+    return writeAddons(addons, std::nullopt, JournalMode::No);
+}
+
+Result<void> Database::writeAddons(std::span<const InstalledAddon> addons, std::optional<QString> removeName,
+                                  JournalMode journaled)
+{
     if (!m_open)
         return std::unexpected(notOpen());
     QSqlDatabase db = QSqlDatabase::database(m_connName);
@@ -261,6 +263,17 @@ Result<void> Database::upsertMany(std::span<const InstalledAddon> addons)
     for (const auto &addon : addons) {
         if (auto stored = upsert(addon); !stored)
             return rollbackChecked(db, q, m_connName, m_open, std::move(stored).error());
+    }
+    if (removeName) {
+        if (auto removed = remove(*removeName); !removed)
+            return rollbackChecked(db, q, m_connName, m_open, std::move(removed).error());
+    }
+    if (journaled == JournalMode::Yes) {
+        q = QSqlQuery(db);
+        q.prepare(u"DELETE FROM file_operations WHERE profile_id=?"_s);
+        q.addBindValue(m_profile);
+        if (!q.exec() || q.numRowsAffected() != 1)
+            return rollbackChecked(db, q, m_connName, m_open, sqlError("committing file journal"_L1, q));
     }
     if (!db.commit()) {
         return rollbackChecked(db, q, m_connName, m_open,
@@ -275,7 +288,8 @@ std::optional<InstalledAddon> Database::get(const QString &name) const
     if (!m_open)
         return std::nullopt;
     QSqlQuery q(QSqlDatabase::database(m_connName));
-    q.prepare(QStringLiteral("SELECT %1 FROM addons WHERE name=?").arg(QLatin1String(kSelectCols)));
+    q.prepare(QStringLiteral("SELECT %1 FROM addons WHERE profile_id=? AND name=?").arg(QLatin1String(kSelectCols)));
+    q.addBindValue(m_profile);
     q.addBindValue(name);
     if (q.exec() && q.next())
         return mapRow(q);
@@ -284,16 +298,25 @@ std::optional<InstalledAddon> Database::get(const QString &name) const
 
 QList<InstalledAddon> Database::all() const
 {
-    QList<InstalledAddon> out;
+    return readAll().value_or(QList<InstalledAddon>());
+}
+
+Result<QList<InstalledAddon>> Database::readAll() const
+{
     if (!m_open)
-        return out;
+        return std::unexpected(notOpen());
+    QList<InstalledAddon> out;
     QSqlQuery q(QSqlDatabase::database(m_connName));
-    if (q.exec(QStringLiteral("SELECT %1 FROM addons ORDER BY name").arg(QLatin1String(kSelectCols)))) {
-        while (q.next()) {
-            if (auto a = mapRow(q))
-                out.append(std::move(*a));
-        }
+    q.prepare(u"SELECT %1 FROM addons WHERE profile_id=? ORDER BY name"_s.arg(kSelectCols));
+    q.addBindValue(m_profile);
+    if (!q.exec())
+        return std::unexpected(sqlError("reading addons"_L1, q));
+    while (q.next()) {
+        if (auto a = mapRow(q))
+            out.append(std::move(*a));
     }
+    if (q.lastError().isValid())
+        return std::unexpected(sqlError("reading addons"_L1, q));
     return out;
 }
 
@@ -303,7 +326,7 @@ Result<QList<std::pair<QString, QString>>> Database::installPathOwners() const
         return std::unexpected(notOpen());
     QList<std::pair<QString, QString>> out;
     QSqlQuery q(QSqlDatabase::database(m_connName));
-    if (!q.exec(QStringLiteral("SELECT name, install_path FROM addons")))
+    if (!q.exec(QStringLiteral("SELECT name, install_path FROM addons WHERE profile_id=%1").arg(m_profile)))
         return std::unexpected(sqlError(QLatin1StringView("reading install path owners"), q));
     while (q.next())
         out.append({q.value(0).toString(), q.value(1).toString()});
@@ -315,7 +338,8 @@ Result<void> Database::remove(const QString &name)
     if (!m_open)
         return std::unexpected(notOpen());
     QSqlQuery q(QSqlDatabase::database(m_connName));
-    q.prepare(QStringLiteral("DELETE FROM addons WHERE name=?"));
+    q.prepare(QStringLiteral("DELETE FROM addons WHERE profile_id=? AND name=?"));
+    q.addBindValue(m_profile);
     q.addBindValue(name);
     if (!q.exec())
         return std::unexpected(sqlError(QLatin1StringView("removing an addon"), q));
@@ -339,18 +363,32 @@ Result<QMap<QString, QString>> Database::readSettings(const QStringList &keys) c
     QMap<QString, QString> values;
     if (keys.isEmpty())
         return values;
-    const auto placeholders = QStringList(keys.size(), QStringLiteral("?")).join(u',');
+    // Keep global and per-client values in the same SQLite snapshot.
+    QStringList selects;
+    QStringList global;
+    for (const auto &key : keys) {
+        const auto column = profileColumn(key);
+        if (column.isEmpty() || (m_profile == 1 && column != u"root")) {
+            global << key;
+        } else {
+            selects << u"SELECT '%1',%2 FROM profiles WHERE id=%3 AND %2 IS NOT NULL"_s.arg(key, column).arg(m_profile);
+        }
+    }
+    if (!global.isEmpty()) {
+        const auto placeholders = QStringList(global.size(), u"?"_s).join(u',');
+        selects << u"SELECT key,value FROM settings WHERE key IN (%1)"_s.arg(placeholders);
+    }
     QSqlQuery q(QSqlDatabase::database(m_connName));
-    if (!q.prepare(QStringLiteral("SELECT key, value FROM settings WHERE key IN (%1)").arg(placeholders)))
-        return std::unexpected(sqlError(QLatin1StringView("preparing a settings read"), q));
-    for (const auto &key : keys)
+    if (!q.prepare(selects.join(u" UNION ALL "_s)))
+        return std::unexpected(sqlError("preparing a settings read"_L1, q));
+    for (const auto &key : std::as_const(global))
         q.addBindValue(key);
     if (!q.exec())
-        return std::unexpected(sqlError(QLatin1StringView("reading settings"), q));
+        return std::unexpected(sqlError("reading settings"_L1, q));
     while (q.next())
         values.insert(q.value(0).toString(), q.value(1).toString());
     if (q.lastError().isValid())
-        return std::unexpected(sqlError(QLatin1StringView("reading settings"), q));
+        return std::unexpected(sqlError("reading settings"_L1, q));
     return values;
 }
 
@@ -362,6 +400,8 @@ QString Database::setting(const QString &key, const QString &def) const
 
 Result<void> Database::setSetting(const QString &key, const QString &value)
 {
+    if (key == u"addonsRoot")
+        return selectProfile(value, ProfileSelection::Remember);
     return setSettings({{key, value}});
 }
 
@@ -380,6 +420,23 @@ Result<void> Database::setSettings(const SettingsBatch &values)
                                sqlError(QLatin1StringView("preparing a setting write"), q));
     }
     for (const auto &[key, value] : values) {
+        const auto column = profileColumn(key);
+        if (column == u"root")
+            return rollbackChecked(d, q, m_connName, m_open, Error::io(u"Select a profile first"_s));
+        if (!column.isEmpty()) {
+            QSqlQuery update(d);
+            update.prepare(u"UPDATE profiles SET %1=? WHERE id=?"_s.arg(column));
+            update.addBindValue(value);
+            update.addBindValue(m_profile);
+            if (!update.exec() || update.numRowsAffected() != 1) {
+                const auto error = sqlError("writing profile"_L1, update);
+                update = QSqlQuery();
+                return rollbackChecked(d, q, m_connName, m_open, error);
+            }
+            // Maintain the original settings keys for the first profile.
+            if (m_profile != 1)
+                continue;
+        }
         q.addBindValue(key);
         q.addBindValue(value);
         if (!q.exec()) {

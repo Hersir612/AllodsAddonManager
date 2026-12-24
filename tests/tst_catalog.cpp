@@ -8,7 +8,7 @@
 #include "ui/InstallCoordinator.h"
 #include "ui/InstalledRows.h"
 #include "providers/ProviderRegistry.h"
-#include "ui/BusyTracker.h"
+#include "application/OperationManager.h"
 #include "ui/BackupCoordinator.h"
 #include "ui/CatalogRows.h"
 
@@ -41,7 +41,7 @@ struct Fixture {
     TokenStore tokens{TokenStore::Backing::Memory};
     ProviderRegistry registry{http, tokens};
     AddonTableModel installed;
-    BusyTracker busy;
+    OperationManager busy;
     CatalogService service{registry, http, &installed, &busy, cache.path()};
 
     Fixture()
@@ -82,10 +82,11 @@ private slots:
     void cacheNameNeverComesFromTheUrl_data();
     void cacheNameNeverComesFromTheUrl();
     void supersededSearchDoesNotReplaceTheNewerOne();
-    void pendingSearchCanOutliveItsServiceAndBusyTracker();
+    void pendingSearchCanOutliveItsServiceAndOperationManager();
     void pendingChecksAndUpdatesSurviveCoordinatorDestruction();
     void cancellingCheckRetryPreservesFailure();
     void duplicateNamesAreNotTargets();
+    void batchRescansOnce();
     void sameAddonFromSeveralSourcesIsOneRow();
     void installedAddonsAreMarked();
     void seedAndSettingsPersist();
@@ -236,13 +237,13 @@ private:
 };
 } // namespace
 
-void TstCatalog::pendingSearchCanOutliveItsServiceAndBusyTracker()
+void TstCatalog::pendingSearchCanOutliveItsServiceAndOperationManager()
 {
     DeferredHttpClient http;
     TokenStore tokens(TokenStore::Backing::Memory);
     ProviderRegistry registry(http, tokens);
     AddonTableModel installed;
-    auto busy = std::make_unique<BusyTracker>();
+    auto busy = std::make_unique<OperationManager>();
     auto service = std::make_unique<CatalogService>(registry, http, &installed, busy.get(), QString());
     service->loadCatalog({});
     QVERIFY(busy->isBusy());
@@ -275,7 +276,7 @@ void TstCatalog::sameAddonFromSeveralSourcesIsOneRow()
         {});
     QCOMPARE(rows.size(), 2);
     const AddonRow &merged = rows.at(0);
-    QCOMPARE(merged.name, QStringLiteral("Modern UI")); // the first spelling seen names the row
+    QCOMPARE(merged.name(), QStringLiteral("Modern UI")); // the first spelling seen names the row
     QCOMPARE(merged.sources.size(), 3);
     // Own GitLab first, then alloder.ru, then GitHub — whatever order they came in.
     QCOMPARE(merged.sources.all().at(0).ref.type, SourceType::GitLab);
@@ -283,22 +284,23 @@ void TstCatalog::sameAddonFromSeveralSourcesIsOneRow()
     QCOMPARE(merged.sources.all().at(2).ref.type, SourceType::GitHub);
     QCOMPARE(merged.sources.activeIndex(), 0);
     QCOMPARE(merged.source(), merged.sources.all().at(0).ref);
-    QCOMPARE(merged.latestVersion, QStringLiteral("3.2"));
-    QCOMPARE(merged.description, QStringLiteral("from alloder")); // first non-empty description
-    QCOMPARE(merged.phase, RowPhase::NotInstalled);
+    QCOMPARE(merged.update.latestVersion, QStringLiteral("3.2"));
+    QVERIFY(merged.catalog);
+    QCOMPARE(merged.catalog->description, QStringLiteral("from alloder")); // first non-empty description
+    QCOMPARE(merged.operation.phase, RowPhase::NotInstalled);
 }
 
 void TstCatalog::installedAddonsAreMarked()
 {
     AddonRow managed;
-    managed.name = QStringLiteral("ModernUI");
-    managed.installedVersion = QStringLiteral("3.0");
-    managed.managed = true;
+    managed.installed.name = QStringLiteral("ModernUI");
+    managed.installed.trackedVersion = QStringLiteral("3.0");
+    managed.installed.managed = true;
     AddonRow unmanaged = managed;
-    unmanaged.name = QStringLiteral("Loose");
-    unmanaged.managed = false;
+    unmanaged.installed.name = QStringLiteral("Loose");
+    unmanaged.installed.managed = false;
     AddonRow missing = managed;
-    missing.name = QStringLiteral("Gone");
+    missing.installed.name = QStringLiteral("Gone");
     missing.missing = true;
 
     const QList<AddonRow> rows = buildCatalogRows(
@@ -307,39 +309,40 @@ void TstCatalog::installedAddonsAreMarked()
          offer(QStringLiteral("Gone"), SourceType::Alloder, QStringLiteral("1.0")),},
         {managed, unmanaged, missing});
     QCOMPARE(rows.size(), 3);
-    QCOMPARE(rows.at(0).phase, RowPhase::UpdateAvailable);
-    QVERIFY(rows.at(0).hasUpdate);
-    QCOMPARE(rows.at(0).installedVersion, QStringLiteral("3.0"));
-    QCOMPARE(rows.at(1).phase, RowPhase::NotInstalled); // on disk but not ours to manage
-    QCOMPARE(rows.at(2).phase, RowPhase::NotInstalled); // tracked, but its folder is gone
+    QCOMPARE(rows.at(0).operation.phase, RowPhase::UpdateAvailable);
+    QVERIFY(rows.at(0).update.hasUpdate);
+    QCOMPARE(rows.at(0).installed.version(), QStringLiteral("3.0"));
+    QCOMPARE(rows.at(1).operation.phase, RowPhase::NotInstalled); // on disk but not ours to manage
+    QCOMPARE(rows.at(2).operation.phase, RowPhase::NotInstalled); // tracked, but its folder is gone
 
     AddonRow universe;
-    universe.name = u"Universe"_s;
-    universe.author = u"OLDodin"_s;
-    universe.installedVersion = u"3.4.11"_s;
-    auto latest = offer(universe.name, SourceType::GitHub, u"3.4.12"_s);
-    latest.sourceRef.owner = latest.author = universe.author;
-    latest.sourceRef.repo = universe.name;
-    const auto match = buildCatalogRows({latest}, {universe}, {universe.author});
-    QCOMPARE(match.first().installedVersion, universe.installedVersion);
-    QCOMPARE(match.first().phase, RowPhase::UpdateAvailable);
-    QVERIFY(!match.first().managed);
-    const auto duplicate = buildCatalogRows({latest}, {universe, universe}, {universe.author});
-    QCOMPARE(duplicate.first().phase, RowPhase::NotInstalled);
+    universe.installed.name = u"Universe"_s;
+    universe.installed.author = u"OLDodin"_s;
+    universe.installed.trackedVersion = u"3.4.11"_s;
+    auto latest = offer(universe.installed.name, SourceType::GitHub, u"3.4.12"_s);
+    latest.sourceRef.owner = latest.author = universe.installed.author;
+    latest.sourceRef.repo = universe.installed.name;
+    const auto match = buildCatalogRows({latest}, {universe}, {universe.installed.author});
+    QCOMPARE(match.first().installed.version(), universe.installed.version());
+    QCOMPARE(match.first().operation.phase, RowPhase::UpdateAvailable);
+    QVERIFY(!match.first().installed.managed);
+    const auto duplicate = buildCatalogRows({latest}, {universe, universe}, {universe.installed.author});
+    QCOMPARE(duplicate.first().operation.phase, RowPhase::NotInstalled);
     const auto global = buildCatalogRows({latest}, {universe}, {});
-    QCOMPARE(global.first().phase, RowPhase::NotInstalled);
+    QCOMPARE(global.first().operation.phase, RowPhase::NotInstalled);
     auto translated = offer(u"Интерфейс"_s, SourceType::Alloder, u"3.4.10"_s);
     translated.fileName = u"Universe.pak"_s;
-    const auto grouped = buildCatalogRows({translated, latest}, {universe}, {universe.author});
+    const auto grouped = buildCatalogRows({translated, latest}, {universe}, {universe.installed.author});
     QCOMPARE(grouped.size(), 1);
-    QCOMPARE(grouped.first().installedVersion, universe.installedVersion);
-    universe.author = u"Other"_s;
-    QCOMPARE(buildCatalogRows({latest}, {universe}, {latest.author}).first().phase, RowPhase::NotInstalled);
+    QCOMPARE(grouped.first().installed.version(), universe.installed.version());
+    universe.installed.author = u"Other"_s;
+    QCOMPARE(buildCatalogRows({latest}, {universe}, {latest.author}).first().operation.phase, RowPhase::NotInstalled);
 
     SourceRef old;
     old.type = SourceType::GitLab;
     old.host = u"gitlab.timurlyashev.su"_s;
     old.projectId = u"18"_s;
+    managed.installed.sourceRef = old;
     managed.sources.add({.ref = old, .version = u"3.0"_s});
     auto github = offer(u"ModernUI"_s, SourceType::GitHub, u"3.1"_s);
     github.sourceRef.owner = u"Hersir612"_s;
@@ -362,9 +365,10 @@ void TstCatalog::manualCheckRefreshesCatalog()
     const auto ref = gh.parseRef(u"Author/Meter"_s);
     QVERIFY(ref);
     AddonRow row;
-    row.name = u"Meter"_s;
-    row.managed = true;
-    row.installedVersion = u"v1"_s;
+    row.installed.name = u"Meter"_s;
+    row.installed.managed = true;
+    row.installed.trackedVersion = u"v1"_s;
+    row.installed.sourceRef = *ref;
     row.sources.add({.ref = *ref, .version = {}});
     f.installed.setRows({row});
     InstallCoordinator installer(f.http, db, f.registry, &f.installed, &f.busy,
@@ -373,19 +377,19 @@ void TstCatalog::manualCheckRefreshesCatalog()
     f.service.loadCatalog({});
     auto *model = f.service.model();
     QCOMPARE(model->rowCount(), 1);
-    QCOMPARE(model->rowAt(0)->latestVersion, u"v1"_s);
+    QCOMPARE(model->rowAt(0)->update.latestVersion, u"v1"_s);
     QCOMPARE(model->rowAt(0)->sources.size(), 2);
     f.http.rules.last().response.body = R"([{"tag_name":"v2","assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])";
     installer.checkForUpdates({}, InstallCoordinator::Check::Background);
-    QCOMPARE(f.installed.rowAt(0)->latestVersion, u"v1"_s);
+    QCOMPARE(f.installed.rowAt(0)->update.latestVersion, u"v1"_s);
     QCOMPARE(f.http.requested.filter(u"/releases?"_s).size(), 1);
     installer.checkForUpdates({});
     QCOMPARE(f.http.requested.filter(u"/releases?"_s).size(), 2);
-    QCOMPARE(f.installed.rowAt(0)->latestVersion, u"v2"_s);
-    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
-    QVERIFY(model->rowAt(0)->hasUpdate);
+    QCOMPARE(f.installed.rowAt(0)->update.latestVersion, u"v2"_s);
+    QCOMPARE(model->rowAt(0)->update.latestVersion, u"v2"_s);
+    QVERIFY(model->rowAt(0)->update.hasUpdate);
     f.service.syncInstalled();
-    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
+    QCOMPARE(model->rowAt(0)->update.latestVersion, u"v2"_s);
 
     const auto source = model->index(0, col(TableColumn::Source));
     QVERIFY(model->setData(source, 1, AddonTableModel::ActiveSourceRole));
@@ -396,7 +400,7 @@ void TstCatalog::manualCheckRefreshesCatalog()
     QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v3"_s);
     f.http.failOn(u"/releases?"_s);
     installer.checkForUpdates({});
-    QCOMPARE(f.installed.rowAt(0)->phase, RowPhase::CheckError);
+    QCOMPARE(f.installed.rowAt(0)->operation.phase, RowPhase::CheckError);
     QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v3"_s);
     const auto cached = gh.catalog();
     QCOMPARE(cached.size(), 1);
@@ -421,39 +425,42 @@ void TstCatalog::lateSearchKeepsCheckedRelease()
     const auto ref = gh.parseRef(u"Author/Meter"_s);
     QVERIFY(ref);
     AddonRow row;
-    row.name = u"Meter"_s;
-    row.managed = true;
-    row.installedVersion = u"v1"_s;
+    row.installed.name = u"Meter"_s;
+    row.installed.managed = true;
+    row.installed.trackedVersion = u"v1"_s;
+    row.installed.sourceRef = *ref;
     row.sources.add({.ref = *ref, .version = u"v1"_s});
     AddonTableModel installed;
     installed.setRows({row});
-    BusyTracker busy;
+    OperationManager busy;
     CatalogService service(registry, http, &installed, &busy, {});
     InstallCoordinator installer(http, db, registry, &installed, &busy,
                                  [] { return QString(); }, [] { return TextEncoding::Cp1251; });
     connect(&installer, &InstallCoordinator::releaseChecked, &service, &CatalogService::releaseChecked);
     // Only the global search is suspended. The snapshot of the author's
     // releases has already been taken when the manual check starts.
-    service.loadCatalog(row.name);
+    service.loadCatalog(row.installed.name);
     const auto *model = service.model();
     QVERIFY(busy.isBusy());
     QCOMPARE(model->rowCount(), 1);
-    QCOMPARE(model->rowAt(0)->latestVersion, u"v1"_s);
+    QCOMPARE(model->rowAt(0)->update.latestVersion, u"v1"_s);
     http.rules.last().response.body = R"([{"tag_name":"v2","published_at":"2026-03-04T12:00:00Z",
         "assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])";
     installer.checkForUpdates({});
     const auto published = QDateTime::fromString(u"2026-03-04T12:00:00Z"_s, Qt::ISODate);
     QVERIFY(!http.finished());
-    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
-    QCOMPARE(model->rowAt(0)->updatedAt, published);
+    QCOMPARE(model->rowAt(0)->update.latestVersion, u"v2"_s);
+    QVERIFY(model->rowAt(0)->catalog);
+    QCOMPARE(model->rowAt(0)->catalog->updatedAt, published);
     QTRY_VERIFY(!busy.isBusy());
     QVERIFY(http.finished());
     QCOMPARE(model->rowCount(), 1);
-    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
-    QCOMPARE(model->rowAt(0)->updatedAt, published);
-    QVERIFY(model->rowAt(0)->hasUpdate);
+    QCOMPARE(model->rowAt(0)->update.latestVersion, u"v2"_s);
+    QVERIFY(model->rowAt(0)->catalog);
+    QCOMPARE(model->rowAt(0)->catalog->updatedAt, published);
+    QVERIFY(model->rowAt(0)->update.hasUpdate);
     service.syncInstalled();
-    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
+    QCOMPARE(model->rowAt(0)->update.latestVersion, u"v2"_s);
 }
 
 void TstCatalog::checkedReleaseUpdatesWholeBundle()
@@ -463,12 +470,13 @@ void TstCatalog::checkedReleaseUpdatesWholeBundle()
     const auto ref = f.registry.github().parseRef(u"Author/Bundle"_s);
     QVERIFY(ref);
     AddonRow first;
-    first.name = u"Meter"_s;
-    first.managed = true;
-    first.installedVersion = u"v1"_s;
+    first.installed.name = u"Meter"_s;
+    first.installed.managed = true;
+    first.installed.trackedVersion = u"v1"_s;
+    first.installed.sourceRef = *ref;
     first.sources.add({.ref = *ref, .version = u"v1"_s});
     auto second = first;
-    second.name = u"Companion"_s;
+    second.installed.name = u"Companion"_s;
     f.installed.setRows({first, second});
     f.serveCatalog(R"({"id":1,"title":"Meter","version":"v5","updatedAt":"2026-02-03T00:00:00Z"},
                       {"id":2,"title":"Companion","version":"v6","updatedAt":"2026-02-03T00:00:00Z"})");
@@ -479,11 +487,12 @@ void TstCatalog::checkedReleaseUpdatesWholeBundle()
                              QDateTime::fromString(u"2026-03-04T12:00:00Z"_s, Qt::ISODate));
     for (const auto &row : model->rows()) {
         QCOMPARE(row.source(), *ref);
-        QCOMPARE(row.latestVersion, u"v2"_s);
-        QCOMPARE(row.phase, RowPhase::UpdateAvailable);
-        QVERIFY(row.hasUpdate);
+        QCOMPARE(row.update.latestVersion, u"v2"_s);
+        QCOMPARE(row.operation.phase, RowPhase::UpdateAvailable);
+        QVERIFY(row.update.hasUpdate);
         // Alloder supplies the description and date for these two entries.
-        QCOMPARE(row.updatedAt, QDateTime::fromString(u"2026-02-03T00:00:00Z"_s, Qt::ISODate));
+        QVERIFY(row.catalog);
+        QCOMPARE(row.catalog->updatedAt, QDateTime::fromString(u"2026-02-03T00:00:00Z"_s, Qt::ISODate));
     }
 }
 
@@ -500,9 +509,10 @@ void TstCatalog::checkedReleaseKeepsCatalogMetadata()
     tracked.type = SourceType::Alloder;
     tracked.addonId = u"1"_s;
     AddonRow row;
-    row.name = u"Meter"_s;
-    row.managed = true;
-    row.installedVersion = u"v1"_s;
+    row.installed.name = u"Meter"_s;
+    row.installed.managed = true;
+    row.installed.trackedVersion = u"v1"_s;
+    row.installed.sourceRef = tracked;
     row.sources.add({.ref = tracked, .version = u"v1"_s});
     f.installed.setRows({row});
     f.service.loadCatalog({});
@@ -512,17 +522,20 @@ void TstCatalog::checkedReleaseKeepsCatalogMetadata()
     // The Alloder entry came from the installation record, not from Browse.
     const auto published = QDateTime::fromString(u"2026-02-01T00:00:00Z"_s, Qt::ISODate);
     f.service.releaseChecked({.ref = tracked, .version = u"v2"_s}, published);
-    QCOMPARE(model->rowAt(0)->updatedAt, QDateTime::fromString(u"2026-01-01T00:00:00Z"_s, Qt::ISODate));
+    QVERIFY(model->rowAt(0)->catalog);
+    QCOMPARE(model->rowAt(0)->catalog->updatedAt, QDateTime::fromString(u"2026-01-01T00:00:00Z"_s, Qt::ISODate));
     const auto ref = gh.parseRef(u"author/meter"_s);
     QVERIFY(ref);
     f.service.releaseChecked({.ref = *ref, .version = u"v3"_s}, published);
-    QCOMPARE(model->rowAt(0)->updatedAt, published);
+    QVERIFY(model->rowAt(0)->catalog);
+    QCOMPARE(model->rowAt(0)->catalog->updatedAt, published);
     QCOMPARE(model->rowAt(0)->source(), tracked);
-    QCOMPARE(model->rowAt(0)->latestVersion, u"v2"_s);
+    QCOMPARE(model->rowAt(0)->update.latestVersion, u"v2"_s);
     QCOMPARE(model->rowAt(0)->sources.size(), 2);
     QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v3"_s);
     f.service.syncInstalled();
-    QCOMPARE(model->rowAt(0)->updatedAt, published);
+    QVERIFY(model->rowAt(0)->catalog);
+    QCOMPARE(model->rowAt(0)->catalog->updatedAt, published);
     QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v3"_s);
 }
 
@@ -533,7 +546,7 @@ void TstCatalog::cancelledSearchKeepsReplacementNotice()
     ProviderRegistry registry(http, tokens);
     registry.github().configure({}, {});
     AddonTableModel installed;
-    BusyTracker busy;
+    OperationManager busy;
     CatalogService service(registry, http, &installed, &busy, {});
     const QSignalSpy notices(&service, &CatalogService::catalogNotice);
     service.loadCatalog(u"first"_s);
@@ -564,7 +577,7 @@ void TstCatalog::versionOriginsFollowSource()
     QVERIFY(index.data(AddonTableModel::SourceNamesRole).toStringList().last().contains(u"stale cache"));
     QVERIFY(model.setData(index, 1, AddonTableModel::ActiveSourceRole));
     QCOMPARE(index.data().toString(), u"v1 (pre-release) (stale cache)"_s);
-    QCOMPARE(model.rowAt(0)->latestVersion, u"v1"_s);
+    QCOMPARE(model.rowAt(0)->update.latestVersion, u"v1"_s);
 }
 
 void TstCatalog::seedAndSettingsPersist()
@@ -630,7 +643,8 @@ void TstCatalog::githubPriorityAndAlloderDetails()
     QVERIFY(row);
     QCOMPARE(row->source().displayId(), u"OLDodin/UniverseMeter"_s);
     QCOMPARE(row->sources.size(), 2);
-    QCOMPARE(row->description, u"Full description"_s);
+    QVERIFY(row->catalog);
+    QCOMPARE(row->catalog->description, u"Full description"_s);
     const auto src = f.service.model()->index(0, col(TableColumn::Source));
     const auto labels = src.data(AddonTableModel::SourceNamesRole).toStringList();
     QCOMPARE(labels.size(), 2);
@@ -684,26 +698,27 @@ void TstCatalog::selectedDoesNotReinstallAndCheckRetryDoesNotInstall()
     f.serveCatalog({});
     f.registry.github().configure({}, {});
     AddonRow row;
-    row.name = u"Sample"_s;
-    row.managed = true;
-    row.phase = RowPhase::UpToDate;
-    row.installedVersion = u"1"_s;
+    row.installed.name = u"Sample"_s;
+    row.installed.managed = true;
+    row.operation.phase = RowPhase::UpToDate;
+    row.installed.trackedVersion = u"1"_s;
     SourceRef ref;
     ref.type = SourceType::GitHub;
     ref.owner = u"One"_s;
-    ref.repo = row.name;
+    ref.repo = row.installed.name;
     ref.host = u"github.com"_s;
+    row.installed.sourceRef = ref;
     row.sources.add({.ref = ref, .version = u"1"_s});
     f.installed.setRows({row});
     InstallCoordinator installer(f.http, db, f.registry, &f.installed, &f.busy,
                                  [&f] { return f.cache.path(); }, [] { return TextEncoding::Utf8; });
-    installer.updateSelected({row.name}, {});
+    installer.updateSelected({row.installed.name}, {});
     QVERIFY(f.http.requested.isEmpty());
-    row.phase = RowPhase::CheckError;
+    row.operation.phase = RowPhase::CheckError;
     f.installed.setRows({row});
     f.http.on(u"/releases?"_s, 200, R"([{"tag_name":"v3","assets":[{"name":"Sample.zip","browser_download_url":"https://x/Sample.zip"}]}])");
-    installer.installOrUpdateRow(row.name, {});
-    QCOMPARE(f.installed.rowAt(0)->phase, RowPhase::UpdateAvailable);
+    installer.installOrUpdateRow(row.installed.name, {});
+    QCOMPARE(f.installed.rowAt(0)->operation.phase, RowPhase::UpdateAvailable);
     QVERIFY(!f.http.requested.contains(u"https://x/Sample.zip"_s));
 }
 
@@ -711,18 +726,19 @@ namespace {
 [[nodiscard]] AddonRow retryRow()
 {
     AddonRow row;
-    row.name = u"Shared"_s;
-    row.managed = true;
-    row.phase = RowPhase::CheckError;
-    row.message = u"Previous failure"_s;
-    row.installedVersion = u"1"_s;
-    row.latestVersion = u"2"_s;
+    row.installed.name = u"Shared"_s;
+    row.installed.managed = true;
+    row.operation.phase = RowPhase::CheckError;
+    row.operation.message = u"Previous failure"_s;
+    row.installed.trackedVersion = u"1"_s;
+    row.update.latestVersion = u"2"_s;
     SourceRef ref;
     ref.type = SourceType::GitHub;
     ref.owner = u"One"_s;
-    ref.repo = row.name;
+    ref.repo = row.installed.name;
     ref.host = u"github.com"_s;
-    row.sources.add({.ref = ref, .version = row.latestVersion});
+    row.installed.sourceRef = ref;
+    row.sources.add({.ref = ref, .version = row.update.latestVersion});
     return row;
 }
 } // namespace
@@ -733,7 +749,7 @@ void TstCatalog::pendingChecksAndUpdatesSurviveCoordinatorDestruction()
     TokenStore tokens(TokenStore::Backing::Memory);
     ProviderRegistry registry(http, tokens);
     AddonTableModel installed;
-    BusyTracker busy;
+    OperationManager busy;
     Database db;
     QVERIFY(db.open(u":memory:"_s));
     auto row = retryRow();
@@ -743,17 +759,17 @@ void TstCatalog::pendingChecksAndUpdatesSurviveCoordinatorDestruction()
             http, db, registry, &installed, &busy, [] { return QString(); }, [] { return TextEncoding::Utf8; });
     };
     auto installer = makeInstaller();
-    installer->installOrUpdateRow(row.name, {});
+    installer->installOrUpdateRow(row.installed.name, {});
     QVERIFY(busy.isBusy());
     installer.reset();
     QTRY_VERIFY(!busy.isBusy());
     QVERIFY(http.requested.isEmpty());
 
-    row.phase = RowPhase::UpdateAvailable;
-    row.hasUpdate = true;
+    row.operation.phase = RowPhase::UpdateAvailable;
+    row.update.hasUpdate = true;
     installed.setRows({row});
     installer = makeInstaller();
-    installer->updateSelected({row.name}, {});
+    installer->updateSelected({row.installed.name}, {});
     QVERIFY(busy.isBusy());
     installer.reset();
     QTRY_VERIFY(!busy.isBusy());
@@ -775,16 +791,53 @@ void TstCatalog::cancellingCheckRetryPreservesFailure()
                  std::to_underlying(RowPhase::Checking));
         stop.request_stop();
     };
-    installer.installOrUpdateRow(row.name, stop.get_token());
+    installer.installOrUpdateRow(row.installed.name, stop.get_token());
     QVERIFY(stop.stop_requested());
     QTRY_VERIFY(!f.busy.isBusy());
-    const auto *after = f.installed.findByName(row.name);
+    const auto *after = f.installed.findByName(row.installed.name);
     QVERIFY(after);
-    QVERIFY(!after->checking);
-    QCOMPARE(after->phase, RowPhase::CheckError);
-    QCOMPARE(after->message, row.message);
-    QCOMPARE(after->latestVersion, row.latestVersion);
-    QVERIFY(!after->hasUpdate);
+    QVERIFY(!after->operation.checking);
+    QCOMPARE(after->operation.phase, RowPhase::CheckError);
+    QCOMPARE(after->operation.message, row.operation.message);
+    QCOMPARE(after->update.latestVersion, row.update.latestVersion);
+    QVERIFY(!after->update.hasUpdate);
+}
+
+void TstCatalog::batchRescansOnce()
+{
+    Fixture f;
+    Database db;
+    QVERIFY(db.open(u":memory:"_s));
+    QList<AddonRow> rows;
+    for (const auto &name : {u"First"_s, u"Second"_s}) {
+        auto row = retryRow();
+        row.installed.name = name;
+        row.installed.path = f.cache.filePath(name + u"-main");
+        row.update.hasUpdate = true;
+        auto ref = row.source();
+        ref.repo = name;
+        row.installed.sourceRef = ref;
+        row.sources = {{.ref = ref, .version = u"v3"_s}};
+        rows.append(row);
+        QFile zip(f.cache.filePath(name + u".zip"));
+        QVERIFY(test::makeZip(zip.fileName(), {{name + u'/' + test::kManifestFile, test::manifest(name)}}));
+        QVERIFY(zip.open(QIODevice::ReadOnly));
+        const auto releases = uR"([{"tag_name":"v3","assets":[{"name":"%1.zip","browser_download_url":"https://x/%1.zip"}]}])"_s;
+        f.http.on(name + u"/releases?", 200, releases.arg(name).toUtf8());
+        f.http.on(name + u".zip", 200, zip.readAll());
+    }
+    f.installed.setRows(rows);
+    InstallCoordinator installer(f.http, db, f.registry, &f.installed, &f.busy,
+                                 [&f] { return f.cache.path(); }, [] { return TextEncoding::Utf8; });
+    QSignalSpy scans(&installer, &InstallCoordinator::needsRescan);
+    installer.updateAll({});
+    QTRY_VERIFY(!f.busy.isBusy());
+    QCOMPARE(db.all().size(), 2);
+    QCOMPARE(scans.size(), 1);
+    for (const auto &row : std::as_const(rows)) {
+        QVERIFY(!f.installed.findByName(row.installed.name)->update.hasUpdate);
+        QCOMPARE(db.get(row.installed.name)->path, row.installed.path);
+    }
 }
 
 void TstCatalog::duplicateNamesAreNotTargets()
@@ -793,33 +846,33 @@ void TstCatalog::duplicateNamesAreNotTargets()
     Database db;
     QVERIFY(db.open(u":memory:"_s));
     auto first = retryRow();
-    first.path = f.cache.filePath(u"One"_s);
-    first.hasUpdate = true;
+    first.installed.path = f.cache.filePath(u"One"_s);
+    first.update.hasUpdate = true;
     auto second = first;
-    second.path = f.cache.filePath(u"Two"_s);
-    QVERIFY(QDir().mkpath(first.path));
-    QVERIFY(QDir().mkpath(second.path));
+    second.installed.path = f.cache.filePath(u"Two"_s);
+    QVERIFY(QDir().mkpath(first.installed.path));
+    QVERIFY(QDir().mkpath(second.installed.path));
     f.installed.setRows({first, second});
     InstallCoordinator installer(f.http, db, f.registry, &f.installed, &f.busy,
                                  [&f] { return f.cache.path(); }, [] { return TextEncoding::Utf8; });
     installer.checkForUpdates({});
-    installer.installOrUpdateRow(first.name, {});
-    installer.updateSelected({first.name}, {});
+    installer.installOrUpdateRow(first.installed.name, {});
+    installer.updateSelected({first.installed.name}, {});
     installer.updateAll({});
     installer.install(first.source(), {});
     installer.addByUrl(u"One/Shared"_s, {});
-    installer.removeAddon(first.name);
+    installer.removeAddon(first.installed.name);
     QVERIFY(f.http.requested.isEmpty());
-    QVERIFY(QDir(first.path).exists());
-    QVERIFY(QDir(second.path).exists());
+    QVERIFY(QDir(first.installed.path).exists());
+    QVERIFY(QDir(second.installed.path).exists());
 
     BackupCoordinator backup(f.http, f.tokens, db, &f.installed, &f.busy, [&f] { return f.cache.path(); });
     backup.setBackupRoot(f.cache.path());
     const QSignalSpy rejected(&backup, &BackupCoordinator::status);
-    backup.backupSelected({first.name}, {});
+    backup.backupSelected({first.installed.name}, {});
     QCOMPARE(rejected.size(), 1);
     QVERIFY(!f.busy.isBusy());
-    const auto catalog = buildCatalogRows({offer(first.name, SourceType::GitHub, u"2"_s)}, f.installed.rows(), {});
+    const auto catalog = buildCatalogRows({offer(first.installed.name, SourceType::GitHub, u"2"_s)}, f.installed.rows(), {});
     QCOMPARE(catalog.size(), 1);
     QVERIFY(catalog.first().ambiguous);
 
@@ -827,7 +880,7 @@ void TstCatalog::duplicateNamesAreNotTargets()
     // Block a third copy from another bundle before publishing any of it.
     QFile zip(f.cache.filePath(u"bundle.zip"_s));
     QVERIFY(test::makeZip(zip.fileName(), {{u"Extra/"_s + test::kManifestFile, test::manifest(u"Extra"_s)},
-                                           {u"Other/"_s + test::kManifestFile, test::manifest(first.name)}}));
+                                           {u"Other/"_s + test::kManifestFile, test::manifest(first.installed.name)}}));
     QVERIFY(zip.open(QIODevice::ReadOnly));
     f.http.on(u"Other/releases?"_s, 200,
               R"([{"tag_name":"v3","assets":[{"name":"Other.zip","browser_download_url":"https://x/Other.zip"}]}])");
@@ -835,7 +888,7 @@ void TstCatalog::duplicateNamesAreNotTargets()
     installer.addByUrl(u"One/Other"_s, {});
     QTRY_VERIFY(!f.busy.isBusy());
     QVERIFY(f.http.requested.contains(u"https://x/Other.zip"_s));
-    QVERIFY(!QFileInfo::exists(f.cache.filePath(first.name)));
+    QVERIFY(!QFileInfo::exists(f.cache.filePath(first.installed.name)));
     QVERIFY(!QFileInfo::exists(f.cache.filePath(u"Extra"_s)));
     QVERIFY(db.all().isEmpty());
 }
@@ -852,8 +905,8 @@ void TstCatalog::manualInstallAmbiguity()
     InstallCoordinator installer(f.http, db, f.registry, &f.installed, &f.busy,
                                  [] { return QString(); }, [] { return TextEncoding::Utf8; });
     AddonRow row;
-    row.name = u"Sample"_s;
-    row.installedVersion = u"v1"_s;
+    row.installed.name = u"Sample"_s;
+    row.installed.trackedVersion = u"v1"_s;
     f.installed.setRows({row});
     installer.checkForUpdates({});
     const auto *ambiguous = f.installed.rowAt(0);
@@ -861,11 +914,11 @@ void TstCatalog::manualInstallAmbiguity()
     QVERIFY(!ambiguous->source().isValid());
     QCOMPARE(ambiguous->sources.size(), 2);
     QVERIFY(!ambiguous->sources.active());
-    QVERIFY(!ambiguous->hasUpdate);
+    QVERIFY(!ambiguous->update.hasUpdate);
     const auto index = f.installed.index(0, col(TableColumn::Source));
     QVERIFY(!index.data(AddonTableModel::ActiveSourceRole).isValid());
     InstalledAddon scanned;
-    scanned.name = row.name;
+    scanned.name = row.installed.name;
     const auto rescanned = buildInstalledRows({scanned}, {}, f.installed.rows());
     QCOMPARE(rescanned.size(), 1);
     QVERIFY(!rescanned.first().sources.active());
@@ -882,13 +935,13 @@ void TstCatalog::manualInstallAmbiguity()
     for (const auto &source : managed.first().sources.all())
         QVERIFY(source.ref.isValid());
 
-    row.author = u"Two"_s;
+    row.installed.author = u"Two"_s;
     f.installed.setRows({row});
     installer.checkForUpdates({});
     const auto *matched = f.installed.rowAt(0);
     QVERIFY(matched);
     QCOMPARE(matched->source().displayId(), u"Two/Sample"_s);
-    QVERIFY(matched->hasUpdate);
+    QVERIFY(matched->update.hasUpdate);
     QVERIFY(db.all().isEmpty());
 }
 
@@ -904,7 +957,7 @@ void TstCatalog::previewKeepsSourceChoice()
     QVERIFY(initial);
     QCOMPARE(initial->sources.size(), 2);
     const auto index = model->index(0, col(TableColumn::Source));
-    QCOMPARE(model->nameAt(0), initial->name);
+    QCOMPARE(model->nameAt(0), initial->name());
     QVERIFY(model->setData(index, 1, AddonTableModel::ActiveSourceRole));
     const auto *picked = model->rowAt(0);
     QVERIFY(picked);
@@ -923,7 +976,7 @@ void TstCatalog::previewKeepsSourceChoice()
     const auto *after = model->findByName(u"UniverseMeter"_s);
     QVERIFY(after);
     QCOMPARE(after->source(), chosen);
-    QVERIFY(after->sourceChosen);
+    QVERIFY(after->selection.sourceChosen);
 }
 
 void TstCatalog::globalSearchReportsPartialFailure()
@@ -965,23 +1018,23 @@ void TstCatalog::changedAuthorsInvalidatePendingCheck()
     const auto seed = gh.catalog(u"UniverseMeter"_s);
     QCOMPARE(seed.size(), 1);
     AddonRow row;
-    row.name = seed.front().name;
-    row.installedVersion = u"1.0"_s;
+    row.installed.name = seed.front().name;
+    row.installed.trackedVersion = u"1.0"_s;
     row.sources.add({.ref = seed.front().sourceRef, .version = u"3.1"_s});
-    row.latestVersion = u"3.1"_s;
-    row.phase = RowPhase::UpdateAvailable;
-    row.hasUpdate = true;
-    row.selected = true;
-    row.sourceChosen = true;
+    row.update.latestVersion = u"3.1"_s;
+    row.operation.phase = RowPhase::UpdateAvailable;
+    row.update.hasUpdate = true;
+    row.selection.selected = true;
+    row.selection.sourceChosen = true;
     f.installed.setRows({row});
     InstallCoordinator installer(f.http, db, f.registry, &f.installed, &f.busy,
                                  [] { return QString(); }, [] { return TextEncoding::Utf8; });
     gh.configure({u"Other"_s, u"OLDodin"_s}, {});
     installer.authorsChanged(gh.authors());
-    const auto *kept = f.installed.findByName(row.name);
+    const auto *kept = f.installed.findByName(row.installed.name);
     QVERIFY(kept);
-    QVERIFY(kept->selected && kept->hasUpdate && kept->sourceChosen);
-    QCOMPARE(kept->latestVersion, row.latestVersion);
+    QVERIFY(kept->selection.selected && kept->update.hasUpdate && kept->selection.sourceChosen);
+    QCOMPARE(kept->update.latestVersion, row.update.latestVersion);
     QCOMPARE(kept->source(), row.source());
 
     f.http.on(u"/users/"_s, 200, "[]");
@@ -998,12 +1051,12 @@ void TstCatalog::changedAuthorsInvalidatePendingCheck()
     installer.checkForUpdates({});
     QVERIFY(changed);
     QVERIFY(!f.busy.isBusy());
-    const auto *after = f.installed.findByName(row.name);
+    const auto *after = f.installed.findByName(row.installed.name);
     QVERIFY(after);
     QVERIFY(after->sources.isEmpty());
-    QVERIFY(!after->hasUpdate);
-    QVERIFY(after->latestVersion.isEmpty());
-    QVERIFY(after->selected);
+    QVERIFY(!after->update.hasUpdate);
+    QVERIFY(after->update.latestVersion.isEmpty());
+    QVERIFY(after->selection.selected);
 }
 
 void TstCatalog::cancelReplacementCheck()
@@ -1018,8 +1071,9 @@ void TstCatalog::cancelReplacementCheck()
     const auto seed = gh.catalog(u"UniverseMeter"_s);
     QCOMPARE(seed.size(), 1);
     AddonRow row;
-    row.name = seed.front().name;
-    row.managed = true;
+    row.installed.name = seed.front().name;
+    row.installed.managed = true;
+    row.installed.sourceRef = seed.front().sourceRef;
     row.sources.add({.ref = seed.front().sourceRef, .version = {}});
     f.installed.setRows({row});
     InstallCoordinator installer(f.http, db, f.registry, &f.installed, &f.busy,
@@ -1035,7 +1089,7 @@ void TstCatalog::cancelReplacementCheck()
         }
     };
     QEventLoop completion;
-    connect(&f.busy, &BusyTracker::busyChanged, &completion, [&completion](bool active) {
+    connect(&f.busy, &OperationManager::busyChanged, &completion, [&completion](bool active) {
         if (!active)
             completion.quit();
     });
@@ -1048,9 +1102,9 @@ void TstCatalog::cancelReplacementCheck()
     }
     QVERIFY(cancelledDuringDiscovery);
     QVERIFY(!f.busy.isBusy());
-    const auto *after = f.installed.findByName(row.name);
+    const auto *after = f.installed.findByName(row.installed.name);
     QVERIFY(after);
-    QCOMPARE(after->phase, RowPhase::Idle);
+    QCOMPARE(after->operation.phase, RowPhase::Idle);
     QCOMPARE(after->source(), row.source());
 }
 

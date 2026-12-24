@@ -17,6 +17,16 @@ Development takes place on GitLab. GitHub mirrors the source and releases starti
 
 ## Features
 
+- **Game profiles.** Use the client selector in the toolbar to switch installations. In **Settings → General**,
+  choose **Add profile…**, select the Addons directory, and enter a client name. Each profile keeps its
+  installed versions, sources, branches, encoding and backup location. Catalog preferences, credentials,
+  language and WebDAV are shared. Removing an inactive profile leaves the game and backups on disk.
+  The CLI resolves the profile from the supplied Addons path without changing the GUI selection.
+- **Migration and recovery.** Before migrating an older database, AAM saves `addons.db.pre-profiles.bak`
+  next to it. Check **Link an unassigned installation…** in General for records without a reliable path.
+  An interrupted file operation is checked on opening its profile. When both versions exist, confirming
+  rollback keeps the replacement in a hidden `.aam-recovered-*` directory beside the original.
+
 - **Three sources, one list.** Browse merges selected GitHub authors, alloder.ru and an optional GitLab
   namespace. A search also queries GitHub globally with the term `allods`. Each addon has a source picker.
   Descriptions, screenshots and history from alloder.ru stay available when downloading from GitHub.
@@ -39,7 +49,9 @@ Development takes place on GitLab. GitHub mirrors the source and releases starti
   **Settings** checkboxes. Click a column heading to select or clear all available components.
   Cancel a preview with **Cancel** or close the dialog. Review the replacement list before confirming.
   AAM stages every selected component before replacing any folder. If a requested component is missing,
-  the restore stops. Unchecked folders stay untouched. Failed swaps roll back together. A cancelled
+  the restore stops. A settings-only restore preserves the installed version, source and commit IDs.
+  File restores update matching tracked folders together in one database transaction.
+  Unchecked folders stay untouched. Failed swaps roll back together. A cancelled
   or failed backup preserves the previous ZIP at the same path. The CLI syntax and ZIP format are unchanged.
 - **Cloud storage.** Yandex.Disk and Nextcloud use WebDAV. A cloud archive downloads once to a
   temporary folder for preview and restore. A failed upload leaves the local copy intact.
@@ -69,9 +81,13 @@ Development takes place on GitLab. GitHub mirrors the source and releases starti
 | --- | --- |
 | ![Browse with details](docs/screenshot-browse.png) | ![Russian UI](docs/screenshot-ru.png) |
 
-![Selective restore in Backups](docs/screenshot-backups.png)
+| Game profiles in Settings | Selective restore in Backups |
+| --- | --- |
+| ![Game profiles in Settings](docs/screenshot-profiles.png) | ![Selective restore in Backups](docs/screenshot-backups.png) |
 
-Screenshots show a sample installation with demonstration versions and archives.
+Screenshots show a sample installation with demonstration profiles, versions and archives. The **Game client**
+selector sits in the main toolbar next to **Backups**; adding, removing and linking profiles is under
+**Settings → General**.
 
 ## Requirements
 
@@ -189,11 +205,13 @@ It selects Automatic for 1251 (Windows-1251) or 65001 (UTF-8). This is a hint ab
 If Cyrillic text displays incorrectly, select the other encoding manually and reinstall the affected addons.
 If the code page is unknown, including on native Linux, confirm Windows-1251 or select UTF-8 to continue.
 Closing the prompt exits setup. After an upgrade AAM keeps either saved encoding without prompting
-and uses Windows-1251 if no valid preference exists. The headless `--install` command still uses
-UTF-8 unless you pass `--cp1251`.
+and uses Windows-1251 if no valid preference exists. The headless `--install` command uses the selected
+profile’s encoding with the same fallback. Pass `--cp1251` to override it for one installation.
 
 Use **Find game** or select the game or Addons folder manually. If one client was
-detected, AAM already shows its addons. **Browse** works before setup. Open **Settings** to
+detected, AAM already shows its addons. Switch clients with the toolbar **Game client** selector and use
+**Manage profiles…** in that selector (or **Settings → General**) to add or remove profiles.
+**Browse** works before setup. Open **Settings** to
 change folders, language, sources, cloud storage or application updates.
 
 Use **Ctrl+F** to focus search, **Esc** to clear filters, **F5** to rescan, **Ctrl+N** to add by URL
@@ -336,19 +354,25 @@ allods-addon-manager --make-update <version> <bundleDir> <out.aamupd> <priv.pem>
 allods-addon-manager --verify-update <pkg.aamupd>
 ```
 
+For `--backup`, each requested name must identify one installed folder. You can use its folder name
+or the addon name from its manifest. An unknown or ambiguous name stops the command before it writes
+the ZIP. Omit the names to include every detected folder.
+
 ## Architecture
 
-Four static libraries enforce the layering **at link time** — a reference from a lower layer up to a higher
-one is a link error, not a convention:
+Five static libraries enforce dependency boundaries at link time.
 
 ```
 aam_ui (Qt Widgets)        MainWindow · AddonPage · CatalogCard · BackupDialog · ActivityDialog
-                           SettingsDialog · AddonTableModel (+ SourceList) · AddonDelegate
+                           SettingsDialog · AddonTableModel · AddonDelegate
                            DescriptionBrowser · CheckBoxHeader · Theme
                            AddonController (facade + composition root) →
-                             InstallCoordinator · CatalogService · BackupCoordinator · BusyTracker
+                             InstallCoordinator · CatalogService · BackupCoordinator
                            InstalledRows · CatalogRows (pure row builders)
 aam_cli (no Qt GUI)        the headless commands: one table of commands, typed exit codes
+        │
+aam_application            ProfileService · InventoryService · InstallService · UpdateService
+                           BackupService · OperationManager · SourceList · UpdateStatus
         │  (QCoro tasks, signals/slots)
 aam_providers              GitHubProvider · GitLabProvider · AlloderProvider · ProviderRegistry
         │  (ISourceProvider strategy port + IHttpClient seam — both in the domain)
@@ -362,7 +386,10 @@ aam_domain (no Qt GUI)     InstalledScanner · AddonDescParser · Database (SQLi
 - **Layered & decoupled.** `aam_domain` links no Qt Widgets/Gui and no providers; `Installer`/`UpdateChecker`
   take what they need by injection (a download-builder callback / an already-resolved provider) instead of
   reaching into the registry. `AddonController` is a thin facade + composition root — the install/update,
-  catalog and backup/cloud concerns each live in their own coordinator, sharing one `BusyTracker`.
+  catalog and backup/cloud concerns each live in their own coordinator, sharing one `OperationManager`.
+- `AddonRow` keeps the actual `InstalledAddon` separate from catalog metadata, source offers,
+  update checks, operation progress and user selection. Changing the selected offer leaves the recorded
+  installation intact. Batch updates refresh affected rows and schedule one final scan.
 - Errors are values (`Result<T>` = `std::expected<T, Error>`, `[[nodiscard]]`); network methods return
   `QCoro::Task<Result<…>>`. A request that got no response is an `Error`, not a status of 0.
 - **Untrusted input is validated once, at the boundary**, and carried in a type: a name that becomes a folder
@@ -376,20 +403,27 @@ aam_domain (no Qt GUI)     InstalledScanner · AddonDescParser · Database (SQLi
 
 ## Tests
 
+Configure with `-DAAM_HEADLESS_TESTS_ONLY=ON` to build the domain, provider and application tests
+without installing Qt Widgets.
+
 ```sh
 cmake --preset linux-debug && cmake --build --preset linux-debug
 ctest --preset linux-debug
 ```
 
-Seventeen QtTest suites: the `Version` comparator; `AddonDescParser`; `FolderName` and path validation;
-archive inspection and extraction, including hostile archives (`ArchiveService`); the `Installer` end to end
-against a fake HTTP client (temp files, cancellation, bundles, error kinds); the provenance `Database`
-(including a database written by v0.4.3); installed-folder scanning and game-path detection; the table model
-(under `QAbstractItemModelTester`), the row builders and alloder-match heuristics; provider JSON parsing and
-token scoping (GitHub, GitLab, alloder); the real `QNetworkClient` against a loopback server (redirects and
-credentials); the catalog service (screenshot cache, superseded searches); the description pane; the
-self-update package round-trip, tamper rejection, asset selection and Windows argument quoting; **backup**
-round-trip, hostile backups and transactional rollback; and **WebDAV**.
+QtTest covers version comparison, both manifest layouts, folder and path validation, archive inspection,
+extraction and rollback. Installer tests use a fake HTTP client to exercise bundles, cancellation and
+failure handling. Networking tests cover provider responses, token scoping, WebDAV and redirects on a
+loopback server. The updater tests cover package round trips, tamper rejection, asset selection and
+Windows argument quoting.
+
+Other suites exercise game detection, scanning, catalog matching, superseded searches, the screenshot
+cache, the description pane and the table model under `QAbstractItemModelTester`.
+
+The application tests cover profile isolation, migration from the v0.4.3 and v0.9.2 schemas,
+installation retries, batch updates and local and WebDAV restores. Recovery tests terminate a worker
+after file replacement and before SQLite commits, then reopen the database to check the original files,
+versions and revisions. Each test uses temporary directories and a private database.
 
 The regression cases cover duplicate manifest names, cancellation of a pending check, startup during
 other work, narrow action cells, catalog actions with unknown versions, restoring individual components,
@@ -423,6 +457,10 @@ cppcheck --project=build/linux-clang/compile_commands.json --file-filter="$PWD/s
 ```
 
 ## Status
+
+**v0.10.0** — Game client profiles isolate installed versions, sources, encodings and backup folders,
+with automatic database migration and recovery of interrupted file operations. Shared application
+services align GUI and CLI behavior, and selective restores preserve addon provenance.
 
 **v0.9.2** — Catalog filters include alternative sources. Settings explain how to enable GitLab
 browsing. The catalog recognizes manual installs that match a selected GitHub author and repository.

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "cli/Cli.h"
 
+#include "application/BackupService.h"
+#include "application/InstallService.h"
+#include "application/InventoryService.h"
+#include "application/ProfileService.h"
 #include "core/AddonMatch.h"
 #include "core/AppPaths.h"
-#include "core/BackupService.h"
 #include "core/Database.h"
 #include "core/FsUtil.h"
 #include "core/ISourceProvider.h"
@@ -24,9 +27,9 @@
 #include <QDirListing>
 #include <QFile>
 #include <QFileInfo>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #include <QStringList>
-#include <QTemporaryDir>
 #include <QTextStream>
 
 #include <QCoro/QCoroTask>
@@ -50,9 +53,12 @@ namespace aam::cli {
 namespace {
 
 // Open the application's own provenance database, reporting why if it cannot be.
-bool openAppDatabase(aam::Database &db, QTextStream &out)
+bool openAppDatabase(aam::Database &db, QTextStream &out, const QString &root = {})
 {
-    const auto opened = db.open(aam::AppPaths::databaseFile());
+    auto opened = db.open(aam::AppPaths::databaseFile());
+    if (opened && !root.isEmpty())
+        opened = ProfileService::select(db, root, ProfileService::Selection::Session)
+                     .and_then([&db](const auto &) { return db.recoverFiles(); });
     if (!opened)
         out << opened.error().message << "\n";
     return opened.has_value();
@@ -105,35 +111,29 @@ ExitCode runBackup(const QString &addonsRoot, const QString &destZip, const QStr
         return ExitCode::Usage;
     }
     aam::Database db;
-    if (!openAppDatabase(db, out))
+    if (!openAppDatabase(db, out, addonsRoot))
         return ExitCode::Failed;
-
-    std::vector<aam::BackupService::Item> items;
-    for (const auto &s : aam::InstalledScanner::scan(addonsRoot)) {
-        const QString folder = s.folderName.isEmpty() ? s.name : s.folderName;
-        if (!names.isEmpty() && !names.contains(folder, Qt::CaseInsensitive)
-            && !names.contains(s.name, Qt::CaseInsensitive))
-            continue;
-        aam::BackupService::Item it;
-        it.name = folder;
-        it.version = s.manifestVersion;
-        if (const auto rec = db.get(s.name)) {
-            if (!rec->trackedVersion.isEmpty())
-                it.version = rec->trackedVersion;
-            it.source = rec->sourceRef;
-        }
-        items.push_back(std::move(it));
+    if (auto locked = db.lockFiles(); !locked) {
+        out << "backup failed: " << locked.error().message << "\n";
+        return ExitCode::Failed;
     }
-
-    const auto r = aam::BackupService::backup(addonsRoot, items, destZip,
-                                              QStringLiteral(AAM_VERSION));
+    const auto unlock = qScopeGuard([&db] { db.unlockFiles(); });
+    // Profile selection canonicalizes the root (resolving symlinked Addons);
+    // read files and sibling Configs from that exact same root.
+    const QString root = db.setting(QStringLiteral("addonsRoot"));
+    const auto items = BackupService::itemsFor(db, InstalledScanner::scan(root), names);
+    if (!items) {
+        out << "backup failed: " << items.error().message << "\n";
+        return ExitCode::Failed;
+    }
+    const auto r = BackupService::backup(root, *items, destZip, QStringLiteral(AAM_VERSION));
     if (!r) {
         out << "backup failed: " << r.error().message << "\n";
         return ExitCode::Failed;
     }
     out << "Backed up " << r->addonCount << " addon(s), " << r->fileCount << " file(s) → "
         << r->path << "\n";
-    out << "Settings root: " << aam::BackupService::configsRootFor(addonsRoot) << "\n";
+    out << "Settings root: " << aam::BackupService::configsRootFor(root) << "\n";
     return ExitCode::Ok;
 }
 
@@ -172,13 +172,22 @@ ExitCode runRestore(const QString &zip, const QString &addonsRoot, const QString
         out << "usage: --restore <backup.zip> <addonsRoot> [name …]\n";
         return ExitCode::Usage;
     }
-    const auto r = aam::BackupService::restore(zip, addonsRoot, names);
+    Database db;
+    if (!openAppDatabase(db, out, addonsRoot))
+        return ExitCode::Failed;
+    if (auto locked = db.lockFiles(); !locked) {
+        out << "restore failed: " << locked.error().message << "\n";
+        return ExitCode::Failed;
+    }
+    const auto unlock = qScopeGuard([&db] { db.unlockFiles(); });
+    const QString root = db.setting(QStringLiteral("addonsRoot"));
+    const auto r = BackupService::restoreTracked(db, zip, root, names);
     if (!r) {
         out << "restore failed: " << r.error().message << "\n";
         printFileRecovery(out, r.error());
         return ExitCode::Failed;
     }
-    out << "Restored " << r->size() << " addon(s) into " << addonsRoot << ":\n";
+    out << "Restored " << r->size() << " addon(s) into " << root << ":\n";
     for (const auto &entry : *r)
         out << "  " << entry.name << "\n";
     return ExitCode::Ok;
@@ -280,31 +289,13 @@ QCoro::Task<ExitCode> cloudRestoreTask(aam::IHttpClient *http, aam::RemoteConfig
                                   QString addonsRoot)
 {
     QTextStream out(stdout);
-    aam::WebDavStorage store(*http, cfg);
-    const QString safe = aam::WebDavStorage::sanitizedFileName(name);
-    if (safe.isEmpty()) {
-        out << "invalid backup name: " << name << "\n";
+    const auto archive = co_await BackupService::downloadPreview(
+        WebDavStorage(*http, std::move(cfg)), std::move(name), {}, {});
+    if (!archive) {
+        out << "download failed: " << archive.error().message << "\n";
         co_return ExitCode::Failed;
     }
-    const QTemporaryDir scratch; // private and generated, removed with the download on return
-    if (!scratch.isValid()) {
-        out << "cannot create a temporary directory: " << scratch.errorString() << "\n";
-        co_return ExitCode::Failed;
-    }
-    const QString tmp = scratch.filePath(safe);
-    const auto dl = co_await store.download(name, tmp);
-    if (!dl) {
-        out << "download failed: " << dl.error().message << "\n";
-        co_return ExitCode::Failed;
-    }
-    const auto rr = aam::BackupService::restore(tmp, addonsRoot);
-    if (!rr) {
-        out << "restore failed: " << rr.error().message << "\n";
-        printFileRecovery(out, rr.error());
-        co_return ExitCode::Failed;
-    }
-    out << "Restored " << rr->size() << " addon(s) from " << name << " into " << addonsRoot << "\n";
-    co_return ExitCode::Ok;
+    co_return runRestore(archive->path, addonsRoot, {});
 }
 
 // Headless dev command: `--latest <url-or-ref>`. Resolves the input through the
@@ -422,24 +413,27 @@ QCoro::Task<ExitCode> installTask(aam::ProviderRegistry *reg, aam::IHttpClient *
         out << "parse error: " << refE.error().message << "\n";
         co_return ExitCode::NotRecognised;
     }
-    const auto relE = co_await p->fetchLatest(*refE);
-    if (!relE) {
-        out << "fetch error: " << relE.error().message << "\n";
-        co_return ExitCode::FetchFailed;
+    const auto tracked = db->readAll();
+    if (!tracked) {
+        out << tracked.error().message << "\n";
+        co_return ExitCode::InstallFailed;
     }
-    out << "Installing " << aam::sourceTypeName(p->type()) << " " << refE->displayId()
-        << " " << relE->version << (relE->prerelease ? " (pre-release)" : "") << " -> " << addonsRoot << (encoding == aam::TextEncoding::Cp1251 ? "  [cp1251]" : "") << "\n";
-
-    aam::Installer installer(*http, *db);
-    aam::InstallRequest ir;
-    ir.ref = *refE;
-    ir.release = *relE;
-    ir.addonsRoot = addonsRoot;
-    ir.localeEncoding = encoding;
-    ir.buildDownload = [p](const aam::SourceRef &r, const aam::AssetInfo &a) {
-        return p->buildDownload(r, a);
+    InstallRequest request;
+    request.ref = *refE;
+    request.addonsRoot = addonsRoot;
+    request.localeEncoding = encoding;
+    const auto inventory = InventoryService::merge(InstalledScanner::scan(addonsRoot), *tracked);
+    if (auto result = InstallService::plan(request, inventory); !result) {
+        out << result.error().message << "\n";
+        co_return ExitCode::InstallFailed;
+    }
+    InstallService::Events events;
+    events.resolved = [&](const ReleaseInfo &release) {
+        out << "Installing " << sourceTypeName(p->type()) << " " << refE->displayId()
+            << " " << release.version << (release.prerelease ? " (pre-release)" : "") << " -> " << addonsRoot
+            << (encoding == TextEncoding::Cp1251 ? "  [cp1251]" : "") << "\n";
     };
-    const auto outE = co_await installer.install(ir, [&out](const aam::InstallProgress &progress) {
+    events.progress = [&out](const InstallProgress &progress) {
         static constexpr std::array<std::string_view, 3> kPhaseNames = {"Downloading", "Extracting", "Finalizing"};
         out << "  [" << kPhaseNames.at(static_cast<std::size_t>(std::to_underlying(progress.phase))).data();
         if (!progress.subject.isEmpty())
@@ -447,10 +441,16 @@ QCoro::Task<ExitCode> installTask(aam::ProviderRegistry *reg, aam::IHttpClient *
         if (progress.percent)
             out << " " << *progress.percent << "%";
         out << "]\n";
-    });
+    };
+    const auto outE = co_await InstallService::execute(Installer(*http, *db), p, std::move(request), {}, std::move(events));
     if (!outE) {
-        out << "install error: " << outE.error().message << "\n";
-        printFileRecovery(out, outE.error());
+        const auto &[stage, error] = outE.error();
+        if (stage == InstallService::Stage::Fetch) {
+            out << "fetch error: " << error.message << "\n";
+            co_return ExitCode::FetchFailed;
+        }
+        out << "install error: " << error.message << "\n";
+        printFileRecovery(out, error);
         co_return ExitCode::InstallFailed;
     }
     for (const auto &a : outE->installed)
@@ -641,13 +641,20 @@ ExitCode install(const QStringList &args)
 {
     QTextStream out(stdout);
     aam::Database db;
-    if (!openAppDatabase(db, out))
+    if (args.at(1).trimmed().isEmpty())
+        return ExitCode::Usage;
+    if (!openAppDatabase(db, out, args.at(1)))
         return ExitCode::Failed;
     // The flag may stand anywhere on the command line, before the command too.
     const bool cp1251 = QCoreApplication::arguments().contains(QStringLiteral("--cp1251"));
-    const aam::TextEncoding encoding = cp1251 ? aam::TextEncoding::Cp1251 : aam::TextEncoding::Utf8;
+    const auto context = ProfileService::current(db);
+    if (!context) {
+        out << context.error().message << "\n";
+        return ExitCode::Failed;
+    }
+    const auto encoding = cp1251 ? TextEncoding::Cp1251 : context->encoding;
     return withProviders([&](aam::ProviderRegistry &registry, aam::IHttpClient &http) {
-        return QCoro::waitFor(installTask(&registry, &http, &db, args.at(0), args.at(1), encoding));
+        return QCoro::waitFor(installTask(&registry, &http, &db, args.at(0), context->root, encoding));
     });
 }
 

@@ -80,7 +80,11 @@ private slots:
         QVERIFY(!QFileInfo::exists(root));
         writeFile(root + u"/A/file"_s, "old");
         writeFile(configs + u"/B/cfg"_s, "old");
-        QVERIFY(BackupService::restoreSelected(zip, root, {{u"A"_s, Settings}, {u"B"_s, Files}}));
+        const auto mixed = BackupService::restoreSelected(zip, root, {{u"A"_s, Settings}, {u"B"_s, Files}});
+        QVERIFY(mixed);
+        QCOMPARE(mixed->size(), 2);
+        QVERIFY(!mixed->first().hasFiles && mixed->first().hasConfig);
+        QVERIFY(mixed->last().hasFiles && !mixed->last().hasConfig);
         QCOMPARE(readFile(root + u"/A/file"_s), "old");
         QCOMPARE(readFile(root + u"/B/file"_s), "new");
         QCOMPARE(readFile(configs + u"/A/cfg"_s), "new");
@@ -515,9 +519,9 @@ void TstBackup::swapManyAtomicRollsBackOnFailure()
     writeFile(d.filePath(u"s1/f"_s), "NEW1");
     writeFile(d.filePath(u"s2/f"_s), "NEW2");
 
-    const std::vector<std::pair<QString, QString>> pairs = {
-        {d.filePath(u"s1"_s), d.filePath(u"t1"_s)},
-        {d.filePath(u"s2"_s), d.filePath(u"missing/t2"_s)}, // parent 'missing' doesn't exist
+    const std::vector<FsUtil::FileSwap> pairs = {
+        {.staging = d.filePath(u"s1"_s), .target = d.filePath(u"t1"_s)},
+        {.staging = d.filePath(u"s2"_s), .target = d.filePath(u"missing/t2"_s)}, // parent 'missing' doesn't exist
     };
     const auto r = FsUtil::swapManyAtomic(pairs);
     QVERIFY(!r.has_value()); // batch failed
@@ -538,7 +542,7 @@ void TstBackup::swapKeepsOriginalWhenRollbackFails()
     writeFile(target + u"/f"_s, "original");
     writeFile(staging + u"/f"_s, "replacement");
 
-    const auto result = FsUtil::swapManyAtomic({{staging, target}}, [&target] -> Result<void> {
+    const auto result = FsUtil::swapManyAtomic({FsUtil::FileSwap{.staging = staging, .target = target}}, [&target] -> Result<void> {
         if (!QDir(target).removeRecursively())
             return std::unexpected(Error::io(u"Could not arrange the test conflict"_s));
         writeFile(target, "conflict");

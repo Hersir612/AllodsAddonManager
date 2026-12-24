@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/MainWindow.h"
+#include "application/InstallService.h"
 #include "ui/SettingsKeys.h"
 
 #include "core/BackupService.h"
@@ -20,6 +21,8 @@
 #include "core/PathDetector.h"
 
 #include <QDialog>
+#include <QComboBox>
+#include <QSignalBlocker>
 #include <QScrollBar>
 #include <QShortcut>
 
@@ -178,6 +181,8 @@ MainWindow::MainWindow(QWidget *parent)
 
     restoreUiState(); // window size, column widths, splitter, last tab (may load Browse)
 
+    checkRecovery();
+    connect(m_controller, &AddonController::profileActivated, this, &MainWindow::checkRecovery);
     m_controller->rescan();
     // Shown last so the scan's own status line does not replace it.
     if (!m_controller->startupProblem().isEmpty())
@@ -187,30 +192,36 @@ MainWindow::MainWindow(QWidget *parent)
 
 void MainWindow::scheduleStartupCheck()
 {
-    // Restoring Browse can keep the catalog busy past the initial delay.
-    // Wait for the next idle event and let a manual check satisfy the request.
+    // Restoring Browse can keep the catalog busy past the initial delay. An
+    // asynchronous first scan can also still have an empty model at that point,
+    // so only judge rowCount once the controller is idle.
     auto *timer = new QTimer(this);
     timer->setSingleShot(true);
     timer->setObjectName(QStringLiteral("startupCheck"));
-    connect(m_controller, &AddonController::updateCheckStarted, timer, [this, timer] {
-        disconnect(m_controller, &AddonController::busyChanged, timer, nullptr);
+    connect(m_controller, &AddonController::updateCheckStarted, timer, [timer] {
         timer->stop();
         timer->deleteLater();
     });
     connect(timer, &QTimer::timeout, this, [this, timer] {
-        if (m_closePending || m_controller->installedModel()->rowCount() == 0) {
+        if (m_closePending) {
+            timer->stop();
             timer->deleteLater();
             return;
         }
-        if (m_controller->busy()) {
-            // The next transition must be busy -> idle. Defer the call until
-            // the finishing coroutine has released the rest of its state.
-            connect(m_controller, &AddonController::busyChanged, timer, [timer] {
-                timer->start(0ms);
-            }, Qt::SingleShotConnection);
+        if (m_controller->busy())
+            return; // inactive single-shot timer is restarted by busyChanged below
+        if (m_controller->installedModel()->rowCount() == 0) {
+            timer->stop();
+            timer->deleteLater();
             return;
         }
+        timer->stop();
+        timer->deleteLater();
         m_controller->checkOnStartup();
+    });
+    connect(m_controller, &AddonController::busyChanged, timer, [timer](bool busy) {
+        if (!busy && !timer->isActive())
+            timer->start(0ms);
     });
     timer->start(700ms);
 }
@@ -232,6 +243,21 @@ void MainWindow::selectFirstBrowseRow()
             m_browseView->model()->index(0, 0)); // fires currentRowChanged → detail pane
 }
 
+void MainWindow::checkRecovery()
+{
+    auto result = m_controller->recoverFiles();
+    if (result)
+        return;
+    if (result.error().kind == Error::Kind::RecoveryRequired) {
+        if (QMessageBox::question(this, tr("Recover interrupted operation"), result.error().message,
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+        result = m_controller->recoverFiles(ConfirmRecovery::Yes);
+    }
+    if (!result)
+        QMessageBox::warning(this, tr("Recover interrupted operation"), result.error().message);
+}
+
 void MainWindow::buildToolbar()
 {
     auto *tb = addToolBar(tr("Main"));
@@ -246,6 +272,35 @@ void MainWindow::buildToolbar()
     auto *spacer = new QWidget(tb);
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     tb->addWidget(spacer);
+    auto *profiles = new QComboBox(tb);
+    profiles->setObjectName(QStringLiteral("clientProfile"));
+    profiles->setAccessibleName(tr("Game client"));
+    profiles->setMaximumWidth(205);
+    const auto refreshProfiles = [this, profiles] {
+        const QSignalBlocker blocker(profiles);
+        profiles->clear();
+        for (const auto &profile : m_controller->profiles()) {
+            if (profile.root.isEmpty() && profile.id != m_controller->profileId())
+                continue;
+            profiles->addItem(profile.name, profile.root);
+            profiles->setItemData(profiles->count() - 1, profile.root, Qt::ToolTipRole);
+        }
+        profiles->setCurrentIndex(std::max(0, profiles->findData(m_controller->addonsRoot())));
+        profiles->insertSeparator(profiles->count());
+        profiles->addItem(tr("Manage profiles…"));
+        profiles->setToolTip(m_controller->addonsRoot());
+    };
+    refreshProfiles();
+    connect(m_controller, &AddonController::profilesChanged, this, refreshProfiles);
+    connect(m_controller, &AddonController::busyChanged, profiles, &QWidget::setDisabled);
+    connect(profiles, &QComboBox::activated, this, [this, profiles, refreshProfiles](int index) {
+        if (index == profiles->count() - 1)
+            openSettings();
+        else if (!profiles->itemData(index).toString().isEmpty())
+            m_controller->setAddonsRoot(profiles->itemData(index).toString());
+        refreshProfiles();
+    });
+    tb->addWidget(profiles);
     const auto *rescan = new QShortcut(QKeySequence::Refresh, this);
     connect(rescan, &QShortcut::activated, this, [this] {
         if (!m_controller->busy())
@@ -385,9 +440,9 @@ void MainWindow::updateSummary()
     int errors = 0;
     int installed = 0;
     for (const auto &row : m_controller->installedModel()->rows()) {
-        updates += row.hasUpdate && !row.ambiguous ? 1 : 0;
+        updates += row.update.hasUpdate && !row.ambiguous ? 1 : 0;
         installed += row.missing ? 0 : 1;
-        errors += row.ambiguous || row.phase == RowPhase::CheckError || row.phase == RowPhase::Error ? 1 : 0;
+        errors += row.ambiguous || row.operation.phase == RowPhase::CheckError || row.operation.phase == RowPhase::Error ? 1 : 0;
     }
     const bool ready = m_controller->rootReady();
     m_installedView->setVisible(ready);
@@ -436,11 +491,11 @@ QWidget *MainWindow::buildBrowseTab()
     m_card = detail;
     connect(detail, &CatalogCard::branchRequested, this, [this] {
         const auto *row = m_controller->browseModel()->rowAt(m_pendingDetailRow);
-        if (!row || row->ambiguous || row->name != m_selectedBrowseName)
+        if (!row || row->ambiguous || row->name() != m_selectedBrowseName)
             return;
         // The catalog spelling can differ from the installed row's manifest
         // name ("Modern UI" vs "ModernUI"): chooseBranch resolves it.
-        chooseBranch(row->source(), row->name);
+        chooseBranch(row->source(), row->name());
     });
     connect(detail, &CatalogCard::actionRequested, this, &MainWindow::runCatalogAction);
     connect(m_controller, &AddonController::catalogDetailsReady, detail, &CatalogCard::showDetails);
@@ -521,7 +576,7 @@ void MainWindow::updateBrowseDetail(const QModelIndex &current)
     m_detailTimer->stop();
     m_pendingDetailRow = current.isValid() ? m_browseProxy->mapToSource(current).row() : -1;
     const auto *row = m_controller->browseModel()->rowAt(m_pendingDetailRow);
-    m_selectedBrowseName = row ? row->name : QString();
+    m_selectedBrowseName = row ? row->name() : QString();
     m_card->showRow(row, m_controller->catalogSettings().branchPicker);
     if (row)
         m_detailTimer->start();
@@ -550,8 +605,8 @@ void MainWindow::showAddonContextMenu(QTableView *view, const QPoint &pos)
         });
     else if (!row->missing)
         menu.addAction(tr("Link source…"), this, [this, index] { bindSource(index); });
-    if (!row->path.isEmpty())
-        menu.addAction(tr("Open folder"), this, [path = row->path] { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); });
+    if (!row->installed.path.isEmpty())
+        menu.addAction(tr("Open folder"), this, [path = row->installed.path] { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); });
     menu.addSeparator();
     menu.addAction(tr("Remove %1").arg(name), this, [this, index] { confirmRemove(index); });
     menu.exec(view->viewport()->mapToGlobal(pos));
@@ -603,38 +658,24 @@ void MainWindow::promptAddByUrl()
     m_controller->addByUrl(input.trimmed());
 }
 
-void MainWindow::chooseBranch(SourceRef source, const QString &installedName)
+void MainWindow::chooseBranch(SourceRef source, QString installedName)
 {
     if (source.type != SourceType::GitLab)
         return;
+    // Own the title before setupRoot() can switch profile and reset the browse model.
+    const QString title = std::move(installedName);
     if (!m_controller->rootReady())
         setupRoot();
     if (!m_controller->rootReady() || m_closePending)
         return;
-    // Bind the choice to the installed row it was opened for. The catalog or
-    // menu spelling can differ from the manifest name the database is keyed
-    // by ("Modern UI" vs "ModernUI"), so resolve by normalized name; several
-    // matches mean the name is shared and no single row may be picked.
-    QString rowName;
-    if (!installedName.isEmpty()) {
-        if (const auto *exact = m_controller->installedModel()->findByName(installedName)) {
-            rowName = exact->name;
-        } else {
-            const QString wanted = AddonMatch::normalizeName(installedName);
-            const AddonRow *match = nullptr;
-            int matches = 0;
-            for (const auto &row : m_controller->installedModel()->rows()) {
-                if (row.ambiguous || AddonMatch::normalizeName(row.name) != wanted)
-                    continue;
-                match = &row;
-                ++matches;
-            }
-            if (matches == 1)
-                rowName = match->name;
-        }
+    const auto target = InstallService::catalogTarget(m_controller->installedModel()->inventory(), source, title);
+    if (!target) {
+        QMessageBox::warning(this, tr("Choose branch…"), target.error().message);
+        return;
     }
+    const QString rowName = target->value_or(QString());
     const auto root = m_controller->addonsRoot();
-    BranchDialog dialog(m_controller->gitlab(), std::move(source), m_controller->busyTracker(), this);
+    BranchDialog dialog(m_controller->gitlab(), std::move(source), m_controller->operationManager(), this);
     if (dialog.exec() != QDialog::Accepted || m_closePending || m_controller->addonsRoot() != root)
         return;
     if (const auto choice = dialog.choice())
@@ -683,9 +724,11 @@ void MainWindow::adaptDetail()
 
 void MainWindow::openSettings()
 {
+    const auto profile = m_controller->profileId();
     SettingsDialog dialog(m_controller, this);
     if (dialog.exec() == QDialog::Accepted) {
-        m_controller->rescan();
+        if (m_controller->profileId() == profile)
+            m_controller->rescan();
         if (m_catalogLoaded)
             m_controller->loadCatalog(m_searchEdit->text());
     }

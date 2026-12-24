@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core/Error.h"
+#include "core/FsUtil.h"
 #include "core/Types.h"
 
 #include <QList>
@@ -9,11 +10,24 @@
 #include <QString>
 #include <QStringList>
 
+#include <memory>
 #include <optional>
+#include <vector>
 #include <span>
 #include <utility>
 
+class QLockFile;
+
 namespace aam {
+
+struct Profile {
+    qint64 id = 0;
+    QString name;
+    QString root;
+};
+
+enum class ProfileSelection { Session, Remember };
+enum class ConfirmRecovery { No, Yes };
 
 using SettingsBatch = QList<std::pair<QString, QString>>;
 
@@ -34,10 +48,28 @@ public:
     [[nodiscard]] Result<void> open(const QString &dbPath);
     [[nodiscard]] bool isOpen() const noexcept { return m_open; }
 
+    [[nodiscard]] QList<Profile> profiles() const;
+    [[nodiscard]] qint64 profileId() const noexcept { return m_profile; }
+    [[nodiscard]] Result<void> selectProfile(const QString &root, ProfileSelection selection = ProfileSelection::Session);
+    [[nodiscard]] Result<void> renameProfile(qint64 id, const QString &name);
+    [[nodiscard]] Result<void> deleteProfile(qint64 id);
+    [[nodiscard]] QStringList unassigned() const;
+    [[nodiscard]] Result<void> assign(const QString &name, const QString &folder);
+
+    // Holds the cross-process file-operation lock until unlockFiles() (idempotent).
+    [[nodiscard]] Result<void> lockFiles();
+    void unlockFiles();
+
+    using Swaps = std::vector<FsUtil::FileSwap>;
+    [[nodiscard]] Result<void> applyFiles(const Swaps &pairs, std::span<const InstalledAddon> addons,
+                                          std::optional<QString> removeName = std::nullopt);
+    [[nodiscard]] Result<void> recoverFiles(ConfirmRecovery confirm = ConfirmRecovery::No);
+
     [[nodiscard]] Result<void> upsert(const InstalledAddon &a);
     [[nodiscard]] Result<void> upsertMany(std::span<const InstalledAddon> addons);
     [[nodiscard]] std::optional<InstalledAddon> get(const QString &name) const;
     [[nodiscard]] QList<InstalledAddon> all() const;
+    [[nodiscard]] Result<QList<InstalledAddon>> readAll() const;
     // (name, install_path) of every row, including rows whose provenance JSON
     // cannot be parsed as a managed addon.
     [[nodiscard]] Result<QList<std::pair<QString, QString>>> installPathOwners() const;
@@ -52,7 +84,13 @@ public:
     [[nodiscard]] Result<void> setSettings(const SettingsBatch &values);
 
 private:
+    enum class JournalMode { No, Yes };
+    [[nodiscard]] Result<void> initializeSchema();
+    [[nodiscard]] Result<void> writeAddons(std::span<const InstalledAddon> addons, std::optional<QString> removeName,
+                                          JournalMode journaled);
+    qint64 m_profile = 1;
     QString m_connName;
+    std::unique_ptr<QLockFile> m_fileLock;
     bool m_open = false;
 };
 

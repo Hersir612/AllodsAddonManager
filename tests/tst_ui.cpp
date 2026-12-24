@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/AppPaths.h"
+#include "core/FsUtil.h"
 #include "core/Database.h"
 #include "providers/GitHubProvider.h"
 #include "ui/ActivityDialog.h"
@@ -26,7 +27,9 @@
 
 #include <QCheckBox>
 #include <QDialogButtonBox>
+#include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QImage>
 #include <QJsonArray>
@@ -130,6 +133,8 @@ private slots:
     void retryDroppedWhenRowSourceChanged();
     void parallelInstallsSerializeOnDestination();
     void restoreReconcilesProvenance();
+    void profileSwitchDropsOldScan();
+    void backupUsesTrackedSource();
     void backupPreviewAndActivity();
     void encodingDetection();
     void encodingFirstRun();
@@ -140,6 +145,9 @@ private slots:
     void catalogSettingsAndMirrorConsent();
     void startupDuringRestore_data();
     void startupDuringRestore();
+    void startupCheckSurvivesSlowFirstScan();
+    void settingsRejectionKeepsProfileAndPreferences();
+    void branchChoiceSurvivesProfileReset();
 };
 
 void TstUi::descriptionLoadsNoResources_data()
@@ -218,9 +226,9 @@ void TstUi::onlyWebLinksAreOpened()
 void TstUi::narrowActionColumn()
 {
     AddonTableModel model;
-    AddonRow installed;
-    installed.name = QStringLiteral("Example");
-    model.setRows({installed});
+    AddonRow installedRow;
+    installedRow.installed.name = QStringLiteral("Example");
+    model.setRows({installedRow});
     const AddonDelegate delegate;
     QImage canvas(36, 38, QImage::Format_ARGB32_Premultiplied);
     canvas.fill(Qt::transparent);
@@ -239,28 +247,27 @@ void TstUi::unknownCatalogVersion()
     using namespace Qt::StringLiterals;
     AddonTableModel model;
     AddonRow row;
-    row.name = u"Example"_s;
-    row.catalog = true;
-    row.installedVersion = u"1.0"_s;
-    row.phase = RowPhase::UpToDate;
+    row.catalog.emplace().name = u"Example"_s;
+    row.installed.trackedVersion = u"1.0"_s;
+    row.operation.phase = RowPhase::UpToDate;
     SourceRef source;
     source.type = SourceType::GitHub;
     source.owner = u"Example"_s;
-    source.repo = row.name;
-    row.sources.add({.ref = source, .version = row.installedVersion});
+    source.repo = row.name();
+    row.sources.add({.ref = source, .version = row.installed.version()});
     source.owner = u"Other"_s;
     row.sources.add({.ref = source, .version = {}});
     model.setRows({row});
     QVERIFY(model.setData(model.index(0, col(TableColumn::Source)), 1, AddonTableModel::ActiveSourceRole));
     const auto *selected = model.rowAt(0);
     QVERIFY(selected);
-    QVERIFY(selected->latestVersion.isEmpty());
-    QCOMPARE(catalogAction(selected->phase, selected->hasUpdate), CatalogAction::Reinstall);
+    QVERIFY(selected->update.latestVersion.isEmpty());
+    QCOMPARE(catalogAction(selected->operation.phase, selected->update.hasUpdate), CatalogAction::Reinstall);
     const auto request = catalogRequest(selected);
     QVERIFY(request);
     QVERIFY(request != catalogRequest(&row)); // same name, different source
     auto refreshed = *selected;
-    refreshed.phase = RowPhase::NotInstalled;
+    refreshed.operation.phase = RowPhase::NotInstalled;
     QVERIFY(request != catalogRequest(&refreshed)); // same source, different action
     refreshed.ambiguous = true;
     QVERIFY(!catalogRequest(&refreshed));
@@ -362,7 +369,7 @@ void TstUi::branchDialog()
     const auto configSha = u"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_s;
     const auto devSha = u"cccccccccccccccccccccccccccccccccccccccc"_s;
     ref->dependencyBranches.insert(project, u"dev"_s);
-    BusyTracker busy;
+    OperationManager busy;
     BranchDialog dialog(gl, *ref, &busy, nullptr);
     dialog.show();
     QTRY_COMPARE(dialog.findChildren<QComboBox *>().size(), 2);
@@ -394,13 +401,13 @@ void TstUi::branchDialog()
         return revisions;
     };
     AddonRow row;
-    row.installedVersion = row.latestVersion = chosen->preview.version;
-    row.installedRevision = pinned->preview.deployment->revision;
-    row.installedRevisions = depShas();
+    row.installed.trackedVersion = row.update.latestVersion = chosen->preview.version;
+    row.installed.revision = pinned->preview.deployment->revision;
+    row.installed.revisions = depShas();
     row.sources.add({.ref = chosen->ref, .version = chosen->preview.version,
                      .revisions = depShas(), .revision = chosen->preview.deployment->revision,});
     QVERIFY(!row.updateAvailable()); // identical SHAs → up to date despite "dev" versions
-    row.installedRevisions.insert(project, configSha); // the dependency moved
+    row.installed.revisions.insert(project, configSha); // the dependency moved
     QVERIFY(row.updateAvailable());
     const auto radios = dialog.findChildren<QRadioButton *>();
     QCOMPARE(radios.size(), 2);
@@ -439,7 +446,7 @@ void TstUi::branchDialogKeepsUserChoiceOnLateReply()
     const auto devSha = u"cccccccccccccccccccccccccccccccccccccccc"_s;
     ref->dependencyBranches.insert(project, u"dev"_s);
     {
-        BusyTracker busy;
+        OperationManager busy;
         BranchDialog dialog(gl, *ref, &busy, nullptr);
         dialog.show();
         QTRY_COMPARE(dialog.findChildren<QComboBox *>().size(), 2);
@@ -456,7 +463,7 @@ void TstUi::branchDialogKeepsUserChoiceOnLateReply()
     }
     {
         // Without a user pick the late reply restores the configured branch.
-        BusyTracker busy;
+        OperationManager busy;
         BranchDialog dialog(gl, *ref, &busy, nullptr);
         dialog.show();
         auto *dep = dialog.findChildren<QComboBox *>().last();
@@ -496,7 +503,7 @@ void TstUi::branchDialogKeepsDependencyAcrossMainBranchSwitch()
             uR"([{"name":"main","default":true,"commit":{"id":"%1"}},)"
             uR"({"name":"feature","commit":{"id":"%2"}}])"_s.arg(mainSha, featureSha).toUtf8());
 
-    BusyTracker busy;
+    OperationManager busy;
     BranchDialog dialog(gl, *ref, &busy, nullptr);
     dialog.show();
     auto *names = dialog.findChild<QComboBox *>(u"branchNames"_s);
@@ -536,7 +543,7 @@ void TstUi::branchDialogFetchesExplicitBranchWhenBranchListFails()
     http.on(u"branches/dev"_s, 200,
             uR"({"name":"dev","commit":{"id":"%1","title":"tip"}})"_s.arg(devSha).toUtf8());
 
-    BusyTracker busy;
+    OperationManager busy;
     BranchDialog dialog(gl, ref, &busy, nullptr);
     dialog.show();
     QTRY_VERIFY(dialog.choice().has_value());
@@ -568,7 +575,7 @@ void TstUi::branchDialogBusyUntilRepliesDrain()
             R"([{"name":"dev","commit":{"id":"cccccccccccccccccccccccccccccccccccccccc"}}])");
     http.on(u"branches?"_s, 200,
             R"([{"name":"main","default":true,"commit":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}])");
-    BusyTracker busy;
+    OperationManager busy;
     auto *dialog = new BranchDialog(gl, *ref, &busy, nullptr);
     dialog->show();
     QVERIFY(busy.isBusy()); // requests are in flight
@@ -610,9 +617,8 @@ void TstUi::retryReplaysFailedBranchChoice()
 
     AddonTableModel model;
     AddonRow row;
-    row.name = tracked.name;
-    row.path = tracked.path;
-    row.managed = true;
+    row.installed = tracked;
+    row.installed.managed = true;
     row.sources.add({.ref = releaseRef, .version = tracked.trackedVersion});
     model.setRows({row});
 
@@ -624,11 +630,11 @@ void TstUi::retryReplaysFailedBranchChoice()
     QVERIFY(!zipBytes.isEmpty());
 
     const auto preview = branchPreview(u"https://gitlab.test/group/meter/archive.zip?sha="_s + mainSha, mainSha);
-    BusyTracker busy;
+    OperationManager busy;
     InstallCoordinator coordinator(http, db, registry, &model, &busy, [&] { return QString(addons); },
                                    [] { return TextEncoding::Utf8; });
     QEventLoop settle;
-    connect(&busy, &BusyTracker::busyChanged, &settle, [&settle](bool active) {
+    connect(&busy, &OperationManager::busyChanged, &settle, [&settle](bool active) {
         if (!active)
             settle.quit();
     });
@@ -759,9 +765,8 @@ void TstUi::retryDroppedWhenRowSourceChanged()
 
     AddonTableModel model;
     AddonRow row;
-    row.name = tracked.name;
-    row.path = tracked.path;
-    row.managed = true;
+    row.installed = tracked;
+    row.installed.managed = true;
     row.sources.add({.ref = releaseRef, .version = tracked.trackedVersion});
     row.sources.add({.ref = githubRef, .version = u"v2"_s});
     model.setRows({row});
@@ -775,11 +780,11 @@ void TstUi::retryDroppedWhenRowSourceChanged()
 
     const QString mainSha(40, u'a');
     const auto preview = branchPreview(u"https://gitlab.test/group/meter/archive.zip?sha="_s + mainSha, mainSha);
-    BusyTracker busy;
+    OperationManager busy;
     InstallCoordinator coordinator(http, db, registry, &model, &busy, [&] { return QString(addons); },
                                    [] { return TextEncoding::Utf8; });
     QEventLoop settle;
-    connect(&busy, &BusyTracker::busyChanged, &settle, [&settle](bool active) {
+    connect(&busy, &OperationManager::busyChanged, &settle, [&settle](bool active) {
         if (!active)
             settle.quit();
     });
@@ -861,16 +866,15 @@ void TstUi::parallelInstallsSerializeOnDestination()
         tracked.sourceRef = name == u"MeterA"_s ? SourceRef(refA) : SourceRef(refB);
         QVERIFY(db.upsert(tracked));
         AddonRow row;
-        row.name = name;
-        row.path = tracked.path;
-        row.managed = true;
+        row.installed = tracked;
+        row.installed.managed = true;
         row.sources.add({.ref = tracked.sourceRef, .version = tracked.trackedVersion});
         auto rows = model.rows();
         rows.append(std::move(row));
         model.setRows(std::move(rows));
     }
 
-    BusyTracker busy;
+    OperationManager busy;
     InstallCoordinator coordinator(http, db, registry, &model, &busy, [&] { return QString(addons); },
                                    [] { return TextEncoding::Utf8; });
     const auto previewA = branchPreview(u"https://gitlab.test/dl/a.zip"_s, shaA);
@@ -921,6 +925,75 @@ void TstUi::parallelInstallsSerializeOnDestination()
     QVERIFY(overlapped);
     QVERIFY(got(u"/dl/a.zip"_s));
     QVERIFY(QFileInfo::exists(addons + u"/MeterB/"_s + QString::fromLatin1(test::kManifestFile)));
+}
+
+void TstUi::profileSwitchDropsOldScan()
+{
+    const QTemporaryDir tmp;
+    const auto oldName = QCoreApplication::applicationName();
+    const auto testMode = QStandardPaths::isTestModeEnabled();
+    const auto restore = qScopeGuard([&] {
+        QCoreApplication::setApplicationName(oldName);
+        QStandardPaths::setTestModeEnabled(testMode);
+    });
+    QStandardPaths::setTestModeEnabled(true);
+    QCoreApplication::setApplicationName(QFileInfo(tmp.path()).fileName());
+    const auto first = tmp.filePath(u"live/Addons"_s);
+    const auto second = tmp.filePath(u"test/Addons"_s);
+    QVERIFY(FsUtil::writeFileAtomic(first + u"/One/" + test::kManifestFile, test::manifest(u"One"_s)));
+    QVERIFY(FsUtil::writeFileAtomic(second + u"/Two/" + test::kManifestFile, test::manifest(u"Two"_s)));
+    AddonController controller;
+    QVERIFY(controller.selectProfile(first));
+    controller.setBackupRoot(tmp.filePath(u"copies"_s));
+    QVERIFY(controller.selectProfile(second));
+    QTRY_VERIFY(!controller.busy());
+    const auto *installed = controller.installedModel();
+    QCOMPARE(installed->rowCount(), 1);
+    QCOMPARE(installed->rowAt(0)->name(), u"Two"_s);
+    QVERIFY(controller.backupRoot() != tmp.filePath(u"copies"_s));
+    controller.restoreFromFile(tmp.filePath(u"missing.zip"_s));
+    QVERIFY(!controller.selectProfile(first));
+    QTRY_VERIFY(!controller.busy());
+    QVERIFY(controller.selectProfile(first));
+    QTRY_VERIFY(!controller.busy());
+    QCOMPARE(controller.backupRoot(), tmp.filePath(u"copies"_s));
+    QCOMPARE(installed->rowAt(0)->name(), u"One"_s);
+}
+
+void TstUi::backupUsesTrackedSource()
+{
+    const QTemporaryDir tmp;
+    const auto root = tmp.filePath(u"Addons"_s);
+    Database db;
+    QVERIFY(db.open(u":memory:"_s));
+    QVERIFY(db.selectProfile(root, ProfileSelection::Remember));
+    InstalledAddon item;
+    item.name = u"Meter"_s;
+    item.folderName = u"Meter-main"_s;
+    item.path = root + u"/Meter-main";
+    item.sourceRef = gitlabRef(u"18"_s);
+    item.trackedVersion = u"2.0"_s;
+    QVERIFY(db.upsert(item));
+    QVERIFY(FsUtil::writeFileAtomic(item.path + u"/file", "old"));
+    AddonRow row;
+    row.installed = item;
+    row.sources.add({.ref = gitlabRef(u"23"_s), .version = u"1.0"_s});
+    FakeHttpClient http;
+    TokenStore tokens(TokenStore::Backing::Memory);
+    AddonTableModel model;
+    model.setRows({row});
+    OperationManager busy;
+    BackupCoordinator coordinator(http, tokens, db, &model, &busy, [root] { return QString(root); });
+    coordinator.setBackupRoot(tmp.path());
+    coordinator.backupAll({});
+    QTRY_VERIFY(!busy.isBusy());
+    const auto files = QDir(tmp.path()).entryList({u"*.zip"_s}, QDir::Files);
+    QCOMPARE(files.size(), 1);
+    const auto contents = BackupService::inspect(tmp.filePath(files.first()));
+    QVERIFY(contents);
+    QCOMPARE(contents->entries.size(), 1U);
+    QCOMPARE(contents->entries.front().source, item.sourceRef);
+    QCOMPARE(contents->entries.front().version, item.trackedVersion);
 }
 
 void TstUi::restoreReconcilesProvenance()
@@ -981,14 +1054,27 @@ void TstUi::restoreReconcilesProvenance()
     manifest.insert(u"addons"_s, QJsonArray{entry});
     const QString zip = tmp.filePath(u"backup.zip"_s);
     QVERIFY(test::makeZip(zip, {{QString::fromLatin1(BackupService::kManifestName), QJsonDocument(manifest).toJson()},
+                                {u"Configs/Meter-main/user.cfg"_s, "settings"},
                                 {u"Addons/Meter-main/AddonDesc.(UIAddon).xdb"_s, test::manifest(stale.name)}}));
 
     FakeHttpClient http;
     TokenStore tokens(TokenStore::Backing::Memory);
     AddonTableModel model;
-    BusyTracker busy;
+    OperationManager busy;
     BackupCoordinator coordinator(http, tokens, db, &model, &busy, [&] { return QString(addons); });
     QSignalSpy rescans(&coordinator, &BackupCoordinator::needsRescan);
+    coordinator.restore(zip, BackupService::Selection{{stale.folderName, BackupService::Parts::Settings}}, {});
+    QTRY_VERIFY(!busy.isBusy());
+    QCOMPARE(rescans.size(), 1);
+    const auto unchanged = db.get(stale.name);
+    QVERIFY(unchanged);
+    QCOMPARE(unchanged->sourceRef, stale.sourceRef);
+    QCOMPARE(unchanged->trackedVersion, stale.trackedVersion);
+    QCOMPARE(unchanged->revision, stale.revision);
+    QCOMPARE(unchanged->revisions, stale.revisions);
+    QVERIFY(QFileInfo::exists(tmp.filePath(u"Configs/Meter-main/user.cfg"_s)));
+    QVERIFY(!QFileInfo::exists(stale.path));
+    rescans.clear();
     coordinator.restore(zip, std::nullopt, {});
     QTRY_VERIFY(!busy.isBusy());
     QCOMPARE(rescans.size(), 1);
@@ -1282,8 +1368,7 @@ void TstUi::catalogSettingsAndMirrorConsent()
     {
         AddonPage catalog(AddonPage::Kind::Catalog, &reopened, nullptr);
         AddonRow modern;
-        modern.catalog = true;
-        modern.name = old.name;
+        modern.catalog.emplace().name = old.name;
         SourceRef gh;
         gh.type = SourceType::GitHub;
         gh.owner = u"Hersir612"_s;
@@ -1291,9 +1376,8 @@ void TstUi::catalogSettingsAndMirrorConsent()
         modern.sources.add({.ref = gh, .version = u"3.22.1"_s});
         modern.sources.add({.ref = old.sourceRef, .version = u"3.22.1"_s});
         AddonRow other;
-        other.catalog = true;
-        other.name = u"Other"_s;
-        gh.repo = other.name;
+        other.catalog.emplace().name = u"Other"_s;
+        gh.repo = other.name();
         other.sources.add({.ref = gh, .version = u"1.0"_s});
         reopened.browseModel()->setRows({modern, other});
         auto *filter = catalog.findChild<QComboBox *>(u"sourceFilter"_s);
@@ -1319,18 +1403,18 @@ void TstUi::catalogSettingsAndMirrorConsent()
         QCOMPARE(UpdateChecker::autoUpdateEnabled(), current);
         AddonPage page(AddonPage::Kind::Installed, &reopened, nullptr);
         AddonRow first;
-        first.name = u"AAA"_s;
-        first.author = u"Someone"_s;
-        first.selected = true;
+        first.installed.name = u"AAA"_s;
+        first.installed.author = u"Someone"_s;
+        first.selection.selected = true;
         AddonRow second;
-        second.name = u"BBB"_s;
-        second.selected = true;
+        second.installed.name = u"BBB"_s;
+        second.selection.selected = true;
         reopened.installedModel()->setRows({first, second});
         page.search()->setText(u"some"_s);
-        QCOMPARE(page.checkedNames(), QStringList{first.name});
+        QCOMPARE(page.checkedNames(), QStringList{first.installed.name});
         page.resetFilters();
-        QCOMPARE(page.checkedNames(), QStringList({first.name, second.name}));
-        second.name = first.name;
+        QCOMPARE(page.checkedNames(), QStringList({first.installed.name, second.installed.name}));
+        second.installed.name = first.installed.name;
         reopened.installedModel()->setRows({first, second});
         page.search()->setText(u"some"_s);
         QCOMPARE(page.proxy()->rowCount(), 1);
@@ -1343,16 +1427,16 @@ void TstUi::catalogSettingsAndMirrorConsent()
     ProviderRegistry registry(http, tokens);
     auto &gh = registry.github();
     gh.configure({u"Hersir612"_s}, {});
-    AddonRow installed;
-    installed.name = old.name;
-    installed.managed = true;
-    installed.sources.add({.ref = old.sourceRef, .version = old.trackedVersion});
+    AddonRow installedRow;
+    installedRow.installed = old;
+    installedRow.installed.managed = true;
+    installedRow.sources.add({.ref = old.sourceRef, .version = old.trackedVersion});
     auto *browse = reopened.browseModel();
-    browse->setRows(buildCatalogRows(gh.catalog(old.name), {installed}, gh.authors()));
+    browse->setRows(buildCatalogRows(gh.catalog(old.name), {installedRow}, gh.authors()));
     QCOMPARE(browse->rowCount(), 1);
     QCOMPARE(browse->rowAt(0)->source(), old.sourceRef);
     // Confirm from inside an older install, then cancel before its first HTTP request.
-    reopened.installedModel()->setRows({installed});
+    reopened.installedModel()->setRows({installedRow});
     bool attempted = false;
     connect(reopened.installedModel(), &QAbstractItemModel::dataChanged, &reopened, [&] {
         attempted = true;
@@ -1361,12 +1445,13 @@ void TstUi::catalogSettingsAndMirrorConsent()
     }, Qt::SingleShotConnection);
     reopened.installOrUpdateRow(old.name);
     QVERIFY(attempted);
-    QVERIFY(!reopened.hasActiveOperations());
+    QVERIFY(QTest::qWaitFor([&reopened] { return !reopened.hasActiveOperations(); }));
     const auto unchanged = db.get(old.name);
     QVERIFY(unchanged);
     QCOMPARE(unchanged->sourceRef, old.sourceRef);
 
     reopened.switchToMirrors(reopened.githubMirrors());
+    QVERIFY(QTest::qWaitFor([&reopened] { return !reopened.hasActiveOperations(); }));
     QVERIFY(reopened.githubMirrors().isEmpty());
     const auto saved = db.get(old.name);
     QVERIFY(saved);
@@ -1383,7 +1468,7 @@ void TstUi::catalogSettingsAndMirrorConsent()
     legacy.sourceRef = old.sourceRef;
     browse->setRows(buildCatalogRows({legacy}, reopened.installedModel()->rows(), {}));
     QCOMPARE(browse->rowCount(), 1);
-    QCOMPARE(browse->rowAt(0)->phase, RowPhase::NotInstalled);
+    QCOMPARE(browse->rowAt(0)->operation.phase, RowPhase::NotInstalled);
     const auto reinstall = browse->rowAt(0)->source();
     QCOMPARE(reinstall, saved->sourceRef);
 
@@ -1398,13 +1483,13 @@ void TstUi::catalogSettingsAndMirrorConsent()
     http.on(u"/ModernUI/releases?"_s, 200,
             R"([{"tag_name":"v3.23","assets":[{"name":"ModernUI.zip","browser_download_url":"https://x/ModernUI.zip"}]}])");
     http.on(u"/ModernUI.zip"_s, 200, bytes);
-    BusyTracker busy;
+    OperationManager busy;
     InstallCoordinator installer(http, db, registry, reopened.installedModel(), &busy,
                                  [&tmp] { return tmp.path(); }, [] { return TextEncoding::Utf8; });
     bool installing = false;
     http.duringDownload = [&] { installing = installer.installing(); };
     QEventLoop completion;
-    connect(&busy, &BusyTracker::busyChanged, &completion, [&completion](bool active) {
+    connect(&busy, &OperationManager::busyChanged, &completion, [&completion](bool active) {
         if (!active)
             completion.quit();
     });
@@ -1455,6 +1540,19 @@ void TstUi::startupDuringRestore()
     QApplication::setQuitOnLastWindowClosed(false);
     QStandardPaths::setTestModeEnabled(true);
 
+    // A restore (even a failed one) ends with a rescan. Keep a tracked,
+    // missing addon across that reset so a check never contacts a provider.
+    Database db;
+    QVERIFY(db.open(AppPaths::databaseFile()));
+    QVERIFY(db.selectProfile(tmp.path(), ProfileSelection::Remember));
+    InstalledAddon missing;
+    missing.name = QStringLiteral("Missing");
+    missing.folderName = missing.name;
+    missing.sourceRef.type = SourceType::GitHub;
+    QVERIFY(db.upsert(missing));
+    MainWindow window;
+    QTRY_COMPARE(window.controller()->installedModel()->rowCount(), 1);
+
     QThreadPool *pool = QThreadPool::globalInstance();
     const int oldThreadCount = pool->maxThreadCount();
     pool->setMaxThreadCount(1);
@@ -1471,18 +1569,6 @@ void TstUi::startupDuringRestore()
     });
     QVERIFY(started.tryAcquire(1, 5000));
 
-    // A restore (even a failed one) ends with a rescan. Keep a tracked,
-    // missing addon across that reset so a check never contacts a provider.
-    Database db;
-    QVERIFY(db.open(AppPaths::databaseFile()));
-    InstalledAddon missing;
-    missing.name = QStringLiteral("Missing");
-    missing.folderName = missing.name;
-    missing.sourceRef.type = SourceType::GitHub;
-    QVERIFY(db.upsert(missing));
-    MainWindow window;
-    window.controller()->useAddonsRootForThisRun(tmp.path());
-    QCOMPARE(window.controller()->installedModel()->rowCount(), 1);
     window.show();
     window.controller()->restoreFromFile(tmp.filePath(QStringLiteral("missing.zip")));
     QVERIFY(window.controller()->hasActiveOperations());
@@ -1508,6 +1594,240 @@ void TstUi::startupDuringRestore()
     QTRY_COMPARE(checks.size(), closeWindow ? 0 : 1);
     QCoreApplication::processEvents();
     QCOMPARE(checks.size(), closeWindow ? 0 : 1);
+}
+
+
+void TstUi::startupCheckSurvivesSlowFirstScan()
+{
+    const QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto oldFormat = QSettings::defaultFormat();
+    const auto oldName = QCoreApplication::applicationName();
+    const auto oldOrg = QCoreApplication::organizationName();
+    const bool quitOnClose = QApplication::quitOnLastWindowClosed();
+    const bool testMode = QStandardPaths::isTestModeEnabled();
+    const auto restoreApp = qScopeGuard([&] {
+        QSettings::setDefaultFormat(oldFormat);
+        QCoreApplication::setApplicationName(oldName);
+        QCoreApplication::setOrganizationName(oldOrg);
+        QApplication::setQuitOnLastWindowClosed(quitOnClose);
+        QStandardPaths::setTestModeEnabled(testMode);
+    });
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
+    QCoreApplication::setApplicationName(QFileInfo(tmp.path()).fileName());
+    QCoreApplication::setOrganizationName(QStringLiteral("AllodsAddonManagerTests"));
+    QApplication::setQuitOnLastWindowClosed(false);
+    QStandardPaths::setTestModeEnabled(true);
+
+    const auto root = tmp.filePath(u"Game/data/Mods/Addons"_s);
+    QVERIFY(QDir().mkpath(root));
+    Database db;
+    QVERIFY(db.open(AppPaths::databaseFile()));
+    QVERIFY(db.selectProfile(root, ProfileSelection::Remember));
+    InstalledAddon missing;
+    missing.name = u"Missing"_s;
+    missing.folderName = missing.name;
+    missing.sourceRef.type = SourceType::GitHub;
+    QVERIFY(db.upsert(missing));
+
+    QThreadPool *pool = QThreadPool::globalInstance();
+    const int oldThreadCount = pool->maxThreadCount();
+    pool->setMaxThreadCount(1);
+    const auto restorePool = qScopeGuard([pool, oldThreadCount] { pool->setMaxThreadCount(oldThreadCount); });
+    QSemaphore started;
+    QSemaphore resume;
+    pool->start([&] {
+        started.release();
+        resume.acquire();
+    });
+    auto releaseWorker = qScopeGuard([&] {
+        resume.release();
+        pool->waitForDone();
+    });
+    QVERIFY(started.tryAcquire(1, 5000));
+
+    MainWindow window;
+    window.show();
+    QSignalSpy checks(window.controller(), &AddonController::updateCheckStarted);
+    QTest::qWait(1000); // longer than the 700 ms startup delay
+    auto *timer = window.findChild<QTimer *>(u"startupCheck"_s);
+    QVERIFY2(timer != nullptr, "startup check timer was discarded while the initial scan was running");
+    QCOMPARE(checks.size(), 0);
+
+    resume.release();
+    releaseWorker.dismiss();
+    QTRY_COMPARE(checks.size(), 1);
+}
+
+void TstUi::settingsRejectionKeepsProfileAndPreferences()
+{
+    const QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto oldFormat = QSettings::defaultFormat();
+    const auto oldName = QCoreApplication::applicationName();
+    const auto oldOrg = QCoreApplication::organizationName();
+    const bool quitOnClose = QApplication::quitOnLastWindowClosed();
+    const bool testMode = QStandardPaths::isTestModeEnabled();
+    const auto restoreApp = qScopeGuard([&] {
+        QSettings::setDefaultFormat(oldFormat);
+        QCoreApplication::setApplicationName(oldName);
+        QCoreApplication::setOrganizationName(oldOrg);
+        QApplication::setQuitOnLastWindowClosed(quitOnClose);
+        QStandardPaths::setTestModeEnabled(testMode);
+    });
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
+    QCoreApplication::setApplicationName(QFileInfo(tmp.path()).fileName());
+    QCoreApplication::setOrganizationName(QStringLiteral("AllodsAddonManagerTests"));
+    QApplication::setQuitOnLastWindowClosed(false);
+    QStandardPaths::setTestModeEnabled(true);
+
+    const auto rootA = tmp.filePath(u"A/data/Mods/Addons"_s);
+    const auto rootB = tmp.filePath(u"B/data/Mods/Addons"_s);
+    const auto backupA = tmp.filePath(u"backupA"_s);
+    const auto backupB = tmp.filePath(u"backupB"_s);
+    QVERIFY(QDir().mkpath(rootA));
+    QVERIFY(QDir().mkpath(rootB));
+    Database db;
+    QVERIFY(db.open(AppPaths::databaseFile()));
+    QVERIFY(db.selectProfile(rootA, ProfileSelection::Remember));
+    QVERIFY(db.setSettings({{u"autoAddonEncoding"_s, u"0"_s}, {u"cp1251"_s, u"1"_s},
+                            {u"backupRoot"_s, backupA}, {u"githubAuthors"_s, u"bad login"_s}}));
+    QVERIFY(db.selectProfile(rootB, ProfileSelection::Remember));
+    QVERIFY(db.setSettings({{u"autoAddonEncoding"_s, u"0"_s}, {u"cp1251"_s, u"0"_s},
+                            {u"backupRoot"_s, backupB}}));
+    QVERIFY(db.selectProfile(rootA, ProfileSelection::Remember));
+    const auto profileA = db.profileId();
+    const auto canonicalA = QFileInfo(rootA).canonicalFilePath();
+    const auto canonicalB = QFileInfo(rootB).canonicalFilePath();
+
+    AddonController controller;
+    QCOMPARE(controller.profileId(), profileA);
+    SettingsDialog dialog(&controller);
+    dialog.show();
+    QLineEdit *pathField = nullptr;
+    for (auto *field : dialog.findChildren<QLineEdit *>()) {
+        if (field->text() == controller.addonsRoot())
+            pathField = field;
+    }
+    QVERIFY(pathField);
+    pathField->setText(canonicalB);
+    auto *buttons = dialog.findChild<QDialogButtonBox *>();
+    QVERIFY(buttons);
+    auto *ok = buttons->button(QDialogButtonBox::Ok);
+    QVERIFY(ok);
+
+    QTimer::singleShot(0, &dialog, [] {
+        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+            box->button(QMessageBox::No)->click();
+    });
+    ok->click();
+    // Rejecting the author replacement never switched to B or overwrote its fields.
+    QCOMPARE(controller.profileId(), profileA);
+    QCOMPARE(controller.addonsRoot(), canonicalA);
+    QCOMPARE(controller.encodingMode(), EncodingMode::Cp1251);
+    QCOMPARE(controller.backupRoot(), backupA);
+
+    QTimer::singleShot(0, &dialog, [] {
+        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+            box->button(QMessageBox::Yes)->click();
+    });
+    ok->click();
+    // Switching to an existing profile keeps that profile's encoding and backup folder.
+    QCOMPARE(controller.addonsRoot(), canonicalB);
+    QVERIFY(controller.profileId() != profileA);
+    QCOMPARE(controller.encodingMode(), EncodingMode::Utf8);
+    QCOMPARE(controller.backupRoot(), backupB);
+}
+
+void TstUi::branchChoiceSurvivesProfileReset()
+{
+    const QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto oldFormat = QSettings::defaultFormat();
+    const auto oldName = QCoreApplication::applicationName();
+    const auto oldOrg = QCoreApplication::organizationName();
+    const bool quitOnClose = QApplication::quitOnLastWindowClosed();
+    const bool testMode = QStandardPaths::isTestModeEnabled();
+    const auto restoreApp = qScopeGuard([&] {
+        QSettings::setDefaultFormat(oldFormat);
+        QCoreApplication::setApplicationName(oldName);
+        QCoreApplication::setOrganizationName(oldOrg);
+        QApplication::setQuitOnLastWindowClosed(quitOnClose);
+        QStandardPaths::setTestModeEnabled(testMode);
+    });
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
+    QCoreApplication::setApplicationName(QFileInfo(tmp.path()).fileName());
+    QCoreApplication::setOrganizationName(QStringLiteral("AllodsAddonManagerTests"));
+    QApplication::setQuitOnLastWindowClosed(false);
+    QStandardPaths::setTestModeEnabled(true);
+
+    const auto game = tmp.filePath(u"Game"_s);
+    QVERIFY(QDir().mkpath(game + u"/data/Mods/Addons"_s));
+    Database db;
+    QVERIFY(db.open(AppPaths::databaseFile()));
+    QVERIFY(db.selectProfile(tmp.filePath(u"absent"_s), ProfileSelection::Remember));
+    QVERIFY(db.setSetting(u"gitlabBranchPicker"_s, u"1"_s));
+
+    MainWindow window;
+    AddonRow row;
+    row.catalog.emplace().name = u"MyGitLab"_s;
+    SourceRef ref;
+    ref.type = SourceType::GitLab;
+    ref.host = u"example.invalid"_s;
+    ref.projectId = u"1"_s;
+    CatalogOffer offer;
+    offer.ref = ref;
+    row.sources.add(offer);
+    row.operation.phase = RowPhase::NotInstalled;
+    auto *model = window.controller()->browseModel();
+    model->setRows({row});
+    window.selectFirstBrowseRow();
+
+    bool folderAccepted = false;
+    QTimer modalTimer;
+    modalTimer.setInterval(25ms);
+    QObject::connect(&modalTimer, &QTimer::timeout, &window, [&] {
+        auto *modal = QApplication::activeModalWidget();
+        if (!modal)
+            return;
+        if (auto *files = qobject_cast<QFileDialog *>(modal)) {
+            if (!folderAccepted) {
+                folderAccepted = true;
+                files->setDirectory(game);
+                static_cast<QDialog *>(files)->done(QDialog::Accepted);
+            }
+            return;
+        }
+        // Reject once BranchDialog's fetch coroutines have drained (busy is
+        // false) so no detached network coroutine frame outlives the test.
+        if (auto *dialog = qobject_cast<QDialog *>(modal); dialog && !window.controller()->busy())
+            dialog->reject();
+    });
+    modalTimer.start();
+    QElapsedTimer clock;
+    clock.start();
+    QTimer guard;
+    guard.setInterval(200ms);
+    QObject::connect(&guard, &QTimer::timeout, &window, [&] {
+        if (clock.elapsed() < 8000)
+            return;
+        for (auto *widget : QApplication::topLevelWidgets())
+            if (auto *dialog = qobject_cast<QDialog *>(widget); dialog && dialog->isVisible())
+                dialog->reject();
+    });
+    guard.start();
+
+    auto *card = window.findChild<CatalogCard *>();
+    QVERIFY(card);
+    emit card->branchRequested();
+    QVERIFY(folderAccepted);
+    window.controller()->stopForShutdown();
+    QTRY_VERIFY(!window.controller()->busy());
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QTest::qWait(50);
 }
 
 QTEST_MAIN(TstUi)

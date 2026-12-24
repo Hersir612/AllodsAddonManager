@@ -506,14 +506,9 @@ struct RestorePlan {
     return plan;
 }
 
-// Temporary directories stay on the corresponding target volumes for rename.
-struct RestoreStaging {
-    std::optional<QTemporaryDir> addons;
-    std::optional<QTemporaryDir> configs;
-};
-
 [[nodiscard]] Result<RestorePlan> stageEntries(struct archive *a, const RestorePlan &wanted,
-                                               const RestoreStaging &staging, FileProgress &progress)
+                                               const std::optional<QString> &addonsStage,
+                                               const std::optional<QString> &configsStage, FileProgress &progress)
 {
     RestorePlan staged;
     ArchiveIo::ExtractBudget budget;
@@ -533,12 +528,12 @@ struct RestoreStaging {
         const BackupPath &path = **where;
         const QString addon = path.addon.toString();
         const bool isConfig = path.section == Section::Configs;
-        const auto &dir = isConfig ? staging.configs : staging.addons;
+        const auto &dir = isConfig ? configsStage : addonsStage;
         const auto &names = isConfig ? wanted.settings : wanted.files;
         if (!dir || !names.contains(addon))
             continue;
 
-        const QString base = dir->path();
+        const QString base = *dir;
         const QString outPath = base + QLatin1Char('/') + addon + QLatin1Char('/') + path.rel;
         if (!QDir().mkpath(QFileInfo(outPath).absolutePath()))
             return std::unexpected(Error::io(QStringLiteral("cannot prepare %1").arg(outPath)));
@@ -565,28 +560,23 @@ struct RestoreStaging {
     return dir;
 }
 
-[[nodiscard]] Result<void> commitRestore(const RestoreStaging &staging, const RestorePlan &staged,
-                                         const QString &addonsRoot, const QString &configsRoot)
-{
-    // Swap the addons and their configs together. On failure the swap helper
-    // rolls back and reports the location of any original it could not restore.
-    std::vector<std::pair<QString, QString>> pairs;
-    if (staging.addons) {
-        for (const QString &n : staged.files)
-            pairs.emplace_back(staging.addons->filePath(n), QDir(addonsRoot).filePath(n));
-    }
-    if (staging.configs) {
-        for (const QString &n : staged.settings)
-            pairs.emplace_back(staging.configs->filePath(n), QDir(configsRoot).filePath(n));
-    }
-    return FsUtil::swapManyAtomic(pairs);
-}
+} // namespace
 
-[[nodiscard]] Result<QList<BackupService::Entry>> restorePlan(const QString &zipPath, const QString &addonsRoot,
-                                                               const RestorePlan &wanted,
-                                                               const std::vector<BackupService::Entry> &entries,
-                                                               FileProgress &counter)
+Result<BackupService::PreparedRestore> BackupService::prepareRestore(
+    const QString &zipPath, const QString &root, const QStringList &names,
+    const std::optional<Selection> &selection, const Progress &progress, const std::stop_token &token)
 {
+    if (root.trimmed().isEmpty())
+        return std::unexpected(Error::io(QStringLiteral("the Addons folder is not set")));
+    const auto addonsRoot = clean(root);
+    const auto contents = inspect(zipPath, token);
+    if (!contents)
+        return std::unexpected(contents.error());
+    FileProgress counter(progress, contents->fileCount);
+    const auto available = availableParts(*contents, names);
+    const auto wanted = selection ? requestedParts(*selection) : available;
+    if (!available.files.contains(wanted.files) || !available.settings.contains(wanted.settings))
+        return std::unexpected(Error::notFound(QStringLiteral("requested components missing from backup")));
     if (wanted.files.isEmpty() && wanted.settings.isEmpty())
         return std::unexpected(Error::notFound(QStringLiteral("no requested components in backup")));
 
@@ -597,12 +587,14 @@ struct RestoreStaging {
     auto configs = prepare(configsRoot, wanted.settings);
     if (!configs)
         return std::unexpected(configs.error());
-    const RestoreStaging staging{.addons = std::move(*addons), .configs = std::move(*configs)};
+    const auto addonsStage = addons->has_value() ? std::optional((*addons)->path()) : std::nullopt;
+    const auto configsStage = configs->has_value() ? std::optional((*configs)->path()) : std::nullopt;
+    PreparedRestore staging(std::move(*addons), std::move(*configs));
 
     auto reader = ArchiveIo::openRead(zipPath);
     if (!reader)
         return std::unexpected(reader.error());
-    const auto staged = stageEntries(reader->get(), wanted, staging, counter);
+    const auto staged = stageEntries(reader->get(), wanted, addonsStage, configsStage, counter);
     if (!staged)
         return std::unexpected(staged.error());
     if (archive_read_close(reader->get()) != ARCHIVE_OK)
@@ -613,50 +605,45 @@ struct RestoreStaging {
     // folder is touched until all requested components are ready to swap.
     if (*staged != wanted)
         return std::unexpected(Error::notFound(QStringLiteral("backup changed during restore")));
-    if (auto result = commitRestore(staging, *staged, addonsRoot, configsRoot); !result)
-        return std::unexpected(result.error());
-
-    // Report the entries that were actually restored, in the name-sorted order
-    // of the inspected entry index (byName).
-    QList<BackupService::Entry> restored;
-    const QSet<QString> names = staged->files + staged->settings;
-    for (const auto &entry : entries) {
-        if (names.contains(entry.name))
-            restored.append(entry);
+    for (auto entry : contents->entries) {
+        std::optional<FsUtil::FileSwap> filesSwap;
+        std::optional<FsUtil::FileSwap> configSwap;
+        if (staged->files.contains(entry.name) && addonsStage) {
+            filesSwap = FsUtil::FileSwap{.staging = QDir(*addonsStage).filePath(entry.name),
+                                         .target = QDir(addonsRoot).filePath(entry.name),
+            };
+        }
+        if (staged->settings.contains(entry.name) && configsStage) {
+            configSwap = FsUtil::FileSwap{.staging = QDir(*configsStage).filePath(entry.name),
+                                          .target = QDir(configsRoot).filePath(entry.name),
+            };
+        }
+        staging.add(std::move(entry), std::move(filesSwap), std::move(configSwap));
     }
-    return restored;
+    return staging;
 }
 
+namespace {
+Result<QList<BackupService::Entry>> commitRestore(const BackupService::PreparedRestore &staging)
+{
+    if (auto result = FsUtil::swapManyAtomic(staging.swaps()); !result)
+        return std::unexpected(result.error());
+    return staging.entries();
+}
 } // namespace
 
 Result<QList<BackupService::Entry>> BackupService::restore(
     const QString &zipPath, const QString &addonsRoot, const QStringList &names,
     const Progress &progress)
 {
-    if (addonsRoot.trimmed().isEmpty())
-        return std::unexpected(Error::io(QStringLiteral("the Addons folder is not set")));
-    const auto contents = inspect(zipPath);
-    if (!contents)
-        return std::unexpected(contents.error());
-    FileProgress counter(progress, contents->fileCount);
-    return restorePlan(zipPath, clean(addonsRoot), availableParts(*contents, names), contents->entries, counter);
+    return prepareRestore(zipPath, addonsRoot, names, {}, progress).and_then(commitRestore);
 }
 
 Result<QList<BackupService::Entry>> BackupService::restoreSelected(
     const QString &zipPath, const QString &addonsRoot, const Selection &selection,
     const Progress &progress)
 {
-    if (addonsRoot.trimmed().isEmpty())
-        return std::unexpected(Error::io(QStringLiteral("the Addons folder is not set")));
-    const auto contents = inspect(zipPath);
-    if (!contents)
-        return std::unexpected(contents.error());
-    const auto wanted = requestedParts(selection);
-    const auto available = availableParts(*contents, {});
-    if (!available.files.contains(wanted.files) || !available.settings.contains(wanted.settings))
-        return std::unexpected(Error::notFound(QStringLiteral("requested components missing from backup")));
-    FileProgress counter(progress, contents->fileCount);
-    return restorePlan(zipPath, clean(addonsRoot), wanted, contents->entries, counter);
+    return prepareRestore(zipPath, addonsRoot, {}, selection, progress).and_then(commitRestore);
 }
 
 } // namespace aam

@@ -18,7 +18,7 @@
 namespace aam {
 using namespace Qt::StringLiterals;
 
-BranchDialog::BranchDialog(GitLabProvider &provider, SourceRef source, BusyTracker *busy, QWidget *parent)
+BranchDialog::BranchDialog(GitLabProvider &provider, SourceRef source, OperationManager *busy, QWidget *parent)
     : QDialog(parent)
     , m_provider(provider)
     , m_busy(busy)

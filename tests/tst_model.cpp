@@ -21,15 +21,15 @@ private:
     static AddonRow installed(const QString &name)
     {
         AddonRow r;
-        r.name = name;
-        r.phase = RowPhase::Idle; // an installed row
+        r.installed.name = name;
+        r.operation.phase = RowPhase::Idle; // an installed row
         return r;
     }
     static AddonRow catalog(const QString &name)
     {
         AddonRow r;
-        r.name = name;
-        r.phase = RowPhase::NotInstalled; // a Browse row
+        r.catalog.emplace().name = name;
+        r.operation.phase = RowPhase::NotInstalled; // a Browse row
         return r;
     }
 
@@ -90,7 +90,7 @@ private slots:
         al.type = SourceType::Alloder;
         al.addonId = u"42"_s;
         r.sources = {{.ref = gl, .version = u"1.2.0"_s}, {.ref = al, .version = u"1.1.0"_s}};
-        r.latestVersion = u"1.2.0"_s;
+        r.update.latestVersion = u"1.2.0"_s;
 
         AddonTableModel m;
         m.setRows({r});
@@ -112,13 +112,13 @@ private slots:
     void switchClearsStaleUpdate()
     {
         AddonRow row = installed(u"Example"_s);
-        row.installedVersion = u"1.0"_s;
-        row.phase = RowPhase::UpdateAvailable;
-        row.hasUpdate = true;
+        row.installed.trackedVersion = u"1.0"_s;
+        row.operation.phase = RowPhase::UpdateAvailable;
+        row.update.hasUpdate = true;
         SourceRef ref;
         ref.type = SourceType::GitHub;
         ref.owner = u"Author"_s;
-        ref.repo = row.name;
+        ref.repo = row.installed.name;
         row.sources.add({.ref = ref, .version = u"2"_s, .prerelease = true});
         ref.owner = u"Other"_s;
         row.sources.add({.ref = ref, .version = {}});
@@ -128,23 +128,23 @@ private slots:
         QVERIFY(model.setData(model.index(0, col(TableColumn::Source)), 1, AddonTableModel::ActiveSourceRole));
         const auto *changed = model.rowAt(0);
         QVERIFY(changed);
-        QVERIFY(!changed->hasUpdate);
-        QCOMPARE(changed->phase, RowPhase::Idle);
+        QVERIFY(!changed->update.hasUpdate);
+        QCOMPARE(changed->operation.phase, RowPhase::Idle);
     }
 
     void ambiguousInstalledRowsAreNotActionable()
     {
         AddonRow first = installed(u"Shared"_s);
-        first.path = u"Addons/A"_s;
-        first.selected = true;
-        first.hasUpdate = true;
+        first.installed.path = u"Addons/A"_s;
+        first.selection.selected = true;
+        first.update.hasUpdate = true;
         first.sources.add({.ref = alloder(u"17"_s), .version = u"2"_s});
         auto second = first;
-        second.path = u"Addons/B"_s;
+        second.installed.path = u"Addons/B"_s;
         AddonTableModel model;
         model.setRows({first, second});
-        QVERIFY(!model.findByName(first.name));
-        QVERIFY(!model.updateRow(first.name, [](AddonRow &) { QFAIL("Ambiguous mutation"); }));
+        QVERIFY(!model.findByName(first.installed.name));
+        QVERIFY(!model.updateRow(first.installed.name, [](AddonRow &) { QFAIL("Ambiguous mutation"); }));
         QVERIFY(model.selectedNames().isEmpty());
         for (int i = 0; i < model.rowCount(); ++i) {
             const auto idx = model.index(i, col(TableColumn::Name));
@@ -155,7 +155,7 @@ private slots:
             QVERIFY(!model.setData(idx, 0, AddonTableModel::ActiveSourceRole));
         }
         model.setRows({model.rows().first()});
-        QVERIFY(model.findByName(first.name));
+        QVERIFY(model.findByName(first.installed.name));
         QVERIFY(model.selectedNames().isEmpty());
     }
 
@@ -230,6 +230,72 @@ private slots:
         return it == rows.end() ? none : *it;
     }
 
+    void pickerAndCatalogKeepInstalledIdentity()
+    {
+        auto disk = onDisk(u"ModernUI"_s, u"1"_s);
+        disk.folderName = u"ModernUI-main"_s;
+        disk.path = u"Addons/ModernUI-main"_s;
+        disk.author = u"Manifest Author"_s;
+        auto tracked = disk;
+        tracked.sourceRef = gitlab(u"18"_s);
+        tracked.trackedVersion = u"2"_s;
+        tracked.revision = QString(40, u'a');
+        tracked.revisions.insert(u"lib"_s, QString(40, u'b'));
+
+        auto rows = buildInstalledRows({disk}, {tracked}, {});
+        QCOMPARE(rows.size(), 1);
+        // A branch offer replaces the release variant in the same picker slot.
+        auto branch = tracked.sourceRef;
+        branch.branch = u"dev"_s;
+        rows[0].sources.add({.ref = branch, .version = u"3"_s});
+        AddonTableModel model;
+        model.setRows(rows);
+        QVERIFY(model.setData(model.index(0, col(TableColumn::Source)), 0, AddonTableModel::ActiveSourceRole));
+        QCOMPARE(model.rowAt(0)->source(), branch);
+        const auto inventory = model.inventory();
+        QCOMPARE(inventory.size(), 1);
+        const auto &actual = inventory.first();
+        QVERIFY(actual.managed);
+        QCOMPARE(actual.sourceRef, tracked.sourceRef);
+        QCOMPARE(actual.folderName, disk.folderName);
+        QCOMPARE(actual.path, disk.path);
+        QCOMPARE(actual.manifestVersion, disk.manifestVersion);
+        QCOMPARE(actual.version(), tracked.trackedVersion);
+        QCOMPARE(actual.revision, tracked.revision);
+        QCOMPARE(actual.revisions, tracked.revisions);
+
+        AddonInfo offer;
+        offer.name = u"Modern UI"_s;
+        offer.author = u"Catalog Author"_s;
+        offer.sourceRef = alloder(u"17"_s);
+        const auto browse = buildCatalogRows({offer}, model.rows(), {});
+        QCOMPARE(browse.size(), 1);
+        const auto &match = browse.first();
+        QCOMPARE(match.source(), tracked.sourceRef);
+        QCOMPARE(match.name(), offer.name);
+        QCOMPARE(match.author(), offer.author);
+        QCOMPARE(match.installed.name, disk.name);
+        QCOMPARE(match.installed.author, disk.author);
+        QCOMPARE(match.installed.version(), tracked.trackedVersion);
+    }
+
+    void rescanDropsErrorAfterRevisionChange()
+    {
+        auto disk = onDisk(u"Shared"_s, u"1"_s);
+        auto tracked = disk;
+        tracked.sourceRef = gitlab(u"18"_s);
+        tracked.revision = QString(40, u'a');
+        auto previous = buildInstalledRows({disk}, {tracked}, {});
+        previous[0].operation.phase = RowPhase::CheckError;
+        previous[0].operation.message = u"Stale error"_s;
+        previous[0].selection.selected = true;
+        tracked.revision = QString(40, u'b');
+        const auto refreshed = buildInstalledRows({disk}, {tracked}, previous);
+        QCOMPARE(refreshed.first().operation.phase, RowPhase::Idle);
+        QVERIFY(refreshed.first().operation.message.isEmpty());
+        QVERIFY(refreshed.first().selection.selected);
+    }
+
     void rescanKeepsCheckResultsOfOtherAddons()
     {
         // Two addons had updates; A was just updated to 2.0. Rebuilding the table
@@ -246,22 +312,22 @@ private slots:
             {ta, tb}, {});
         for (AddonRow &r : before) { // what an update check wrote into the rows
             r.sources.setActiveVersion(QStringLiteral("2.0"));
-            r.latestVersion = QStringLiteral("2.0");
-            r.hasUpdate = true;
-            r.phase = RowPhase::UpdateAvailable;
+            r.update.latestVersion = QStringLiteral("2.0");
+            r.update.hasUpdate = true;
+            r.operation.phase = RowPhase::UpdateAvailable;
         }
-        before[1].selected = true;
+        before[1].selection.selected = true;
 
         const QList<AddonRow> after = buildInstalledRows(
             {onDisk(QStringLiteral("A"), QStringLiteral("2.0")), onDisk(QStringLiteral("B"), QStringLiteral("1.0"))},
             {ta, tb}, before);
         QCOMPARE(int(after.size()), 2);
-        QCOMPARE(named(after, QStringLiteral("A")).phase, RowPhase::UpToDate);
-        QVERIFY(!named(after, QStringLiteral("A")).hasUpdate);
-        QCOMPARE(named(after, QStringLiteral("B")).phase, RowPhase::UpdateAvailable);
-        QVERIFY(named(after, QStringLiteral("B")).hasUpdate);
-        QCOMPARE(named(after, QStringLiteral("B")).latestVersion, QStringLiteral("2.0"));
-        QVERIFY(named(after, QStringLiteral("B")).selected);
+        QCOMPARE(named(after, QStringLiteral("A")).operation.phase, RowPhase::UpToDate);
+        QVERIFY(!named(after, QStringLiteral("A")).update.hasUpdate);
+        QCOMPARE(named(after, QStringLiteral("B")).operation.phase, RowPhase::UpdateAvailable);
+        QVERIFY(named(after, QStringLiteral("B")).update.hasUpdate);
+        QCOMPARE(named(after, QStringLiteral("B")).update.latestVersion, QStringLiteral("2.0"));
+        QVERIFY(named(after, QStringLiteral("B")).selection.selected);
     }
 
     void rescanKeepsMatchedAndPickedSources()
@@ -274,7 +340,7 @@ private slots:
         // The check matched the addon on alloder.ru and the user picked that source.
         before[0].sources.add({.ref = alloder(QStringLiteral("42")), .version = QStringLiteral("1.5")});
         QVERIFY(before[0].sources.activate(1));
-        before[0].latestVersion = QStringLiteral("1.5");
+        before[0].update.latestVersion = QStringLiteral("1.5");
 
         const QList<AddonRow> after =
             buildInstalledRows({onDisk(QStringLiteral("A"), QStringLiteral("1.0"))}, {t}, before);
@@ -286,8 +352,8 @@ private slots:
         QCOMPARE(*active, 1);
         QCOMPARE(a.source(), alloder(QStringLiteral("42")));
         QCOMPARE(a.source(), a.sources.all().at(*active).ref); // the mirror invariant
-        QCOMPARE(a.latestVersion, QStringLiteral("1.5"));
-        QCOMPARE(a.phase, RowPhase::UpdateAvailable);
+        QCOMPARE(a.update.latestVersion, QStringLiteral("1.5"));
+        QCOMPARE(a.operation.phase, RowPhase::UpdateAvailable);
     }
 
     void rescanDropsStateOfVanishedAddonsAndMarksMissing()
@@ -297,27 +363,27 @@ private slots:
         t.trackedVersion = QStringLiteral("1.0");
         QList<AddonRow> before =
             buildInstalledRows({onDisk(QStringLiteral("Gone"), QStringLiteral("1.0"))}, {t}, {});
-        before[0].selected = true;
-        before[0].latestVersion = QStringLiteral("9.0");
+        before[0].selection.selected = true;
+        before[0].update.latestVersion = QStringLiteral("9.0");
         before[0].sources.setActiveVersion(QStringLiteral("9.0"));
 
         const QList<AddonRow> after = buildInstalledRows({}, {t}, before);
         QCOMPARE(int(after.size()), 1);
         QVERIFY(after.at(0).missing);
-        QCOMPARE(after.at(0).phase, RowPhase::Missing);
-        QVERIFY(!after.at(0).selected); // a missing row cannot stay ticked
+        QCOMPARE(after.at(0).operation.phase, RowPhase::Missing);
+        QVERIFY(!after.at(0).selection.selected); // a missing row cannot stay ticked
         QVERIFY(buildInstalledRows({}, {}, before).isEmpty());
     }
 
     void rescanDoesNotTransferSelectionToANewFolder()
     {
         auto old = installed(u"Shared"_s);
-        old.path = u"Addons/Alternate"_s;
-        old.selected = true;
+        old.installed.path = u"Addons/Alternate"_s;
+        old.selection.selected = true;
         old.sources.add({.ref = alloder(u"17"_s), .version = u"2"_s});
-        const auto after = buildInstalledRows({onDisk(old.name, u"1"_s)}, {}, {old});
+        const auto after = buildInstalledRows({onDisk(old.installed.name, u"1"_s)}, {}, {old});
         QCOMPARE(after.size(), 1);
-        QVERIFY(!after.first().selected);
+        QVERIFY(!after.first().selection.selected);
         QVERIFY(after.first().sources.isEmpty());
     }
 
@@ -327,7 +393,7 @@ private slots:
             buildInstalledRows({onDisk(QStringLiteral("A"), QStringLiteral("1.0"))}, {}, {});
         const QList<AddonRow> again =
             buildInstalledRows({onDisk(QStringLiteral("A"), QStringLiteral("1.0"))}, {}, first);
-        QCOMPARE(again.at(0).phase, RowPhase::Idle);
+        QCOMPARE(again.at(0).operation.phase, RowPhase::Idle);
         QVERIFY(again.at(0).sources.isEmpty());
         QVERIFY(!again.at(0).source().isValid());
     }
@@ -345,15 +411,15 @@ private slots:
 
         AddonTableModel m;
         AddonRow r = installed(QStringLiteral("A"));
-        r.installedVersion = QStringLiteral("dev 1a2b3c4");
-        r.phase = RowPhase::UpToDate;
+        r.installed.trackedVersion = QStringLiteral("dev 1a2b3c4");
+        r.operation.phase = RowPhase::UpToDate;
         r.sources = {{.ref = gitlab(QStringLiteral("g/a")), .version = QStringLiteral("dev 1a2b3c4")},
                      {.ref = gitlab(QStringLiteral("g/fork")), .version = QStringLiteral("dev 9f8e7d6")},};
         m.setRows({r});
         // Picking the other source: a different commit is an update there, exactly
         // as the update check would report it.
         QVERIFY(m.setData(m.index(0, col(TableColumn::Source)), 1, AddonTableModel::ActiveSourceRole));
-        QCOMPARE(m.rowAt(0)->phase, RowPhase::UpdateAvailable);
+        QCOMPARE(m.rowAt(0)->operation.phase, RowPhase::UpdateAvailable);
     }
 
     void modelHonoursTheItemModelContract()
@@ -367,12 +433,12 @@ private slots:
         AddonRow a = installed(QStringLiteral("A"));
         a.sources = {{.ref = gitlab(QStringLiteral("g/a")), .version = QStringLiteral("1.0")},
                      {.ref = alloder(QStringLiteral("1")), .version = QStringLiteral("2.0")},};
-        a.installedVersion = QStringLiteral("1.0");
+        a.installed.trackedVersion = QStringLiteral("1.0");
         m.setRows({a, installed(QStringLiteral("B")), catalog(QStringLiteral("C"))});
         QCOMPARE(m.rowCount(), 3);
         QCOMPARE(m.columnCount(), kTableColumnCount);
 
-        QVERIFY(m.updateRow(QStringLiteral("B"), [](AddonRow &r) { r.phase = RowPhase::Checking; }));
+        QVERIFY(m.updateRow(QStringLiteral("B"), [](AddonRow &r) { r.operation.phase = RowPhase::Checking; }));
         QVERIFY(!m.updateRow(QStringLiteral("nobody"), [](AddonRow &) {}));
         QVERIFY(m.setData(m.index(0, col(TableColumn::Name)), Qt::Checked, Qt::CheckStateRole));
         QVERIFY(m.setData(m.index(0, col(TableColumn::Source)), 1, AddonTableModel::ActiveSourceRole));
@@ -420,7 +486,7 @@ private slots:
         QCOMPARE(list.active()->version, QStringLiteral("2.1"));
 
         // Reordering keeps the same source in use, wherever it lands.
-        list.orderBy([](const RowSource &s) { return s.ref.type == SourceType::Alloder ? 0 : 1; });
+        list.orderBy([](const CatalogOffer &s) { return s.ref.type == SourceType::Alloder ? 0 : 1; });
         QCOMPARE(list.all().at(0).ref, al);
         QCOMPARE(list.activeRef(), al);
         QCOMPARE(list.activeIndex(), 0);
@@ -522,11 +588,11 @@ private slots:
         QCOMPARE(browse.size(), 1);
         const AddonRow &row = browse.first();
         QCOMPARE(row.source(), branch);
-        QVERIFY(row.latestVersion != releaseTag);
-        QVERIFY(row.latestVersion.isEmpty());
-        QVERIFY(!row.hasUpdate);
+        QVERIFY(row.update.latestVersion != releaseTag);
+        QVERIFY(row.update.latestVersion.isEmpty());
+        QVERIFY(!row.update.hasUpdate);
         QVERIFY(!row.updateAvailable());
-        QCOMPARE(row.phase, RowPhase::UpToDate);
+        QCOMPARE(row.operation.phase, RowPhase::UpToDate);
 
         AddonTableModel model;
         model.setRows(browse);
@@ -538,13 +604,13 @@ private slots:
         onRelease.revision.clear();
         QList<AddonRow> releaseInstalled = buildInstalledRows({onRelease}, {onRelease}, {});
         releaseInstalled[0].sources.add({.ref = release, .version = releaseTag});
-        releaseInstalled[0].latestVersion = releaseTag;
+        releaseInstalled[0].update.latestVersion = releaseTag;
         const QList<AddonRow> releaseBrowse = buildCatalogRows({offer}, releaseInstalled, {});
         QCOMPARE(releaseBrowse.size(), 1);
-        QCOMPARE(releaseBrowse.first().latestVersion, releaseTag);
-        QVERIFY(releaseBrowse.first().hasUpdate);
+        QCOMPARE(releaseBrowse.first().update.latestVersion, releaseTag);
+        QVERIFY(releaseBrowse.first().update.hasUpdate);
         QVERIFY(releaseBrowse.first().updateAvailable());
-        QCOMPARE(releaseBrowse.first().phase, RowPhase::UpdateAvailable);
+        QCOMPARE(releaseBrowse.first().operation.phase, RowPhase::UpdateAvailable);
     }
 
     void rescanFollowsANewTrackedSource()
@@ -565,8 +631,8 @@ private slots:
         const AddonRow a = named(after, QStringLiteral("A"));
         QCOMPARE(a.source(), alloder(QStringLiteral("42")));
         QCOMPARE(a.sources.size(), 2); // GitLab stays on offer in the picker
-        QCOMPARE(a.latestVersion, QStringLiteral("1.5"));
-        QVERIFY(!a.hasUpdate);
+        QCOMPARE(a.update.latestVersion, QStringLiteral("1.5"));
+        QVERIFY(!a.update.hasUpdate);
     }
 
     void rescanFollowsATrackedSourceVariantSwitch()
@@ -592,7 +658,7 @@ private slots:
         QCOMPARE(a.source(), branch); // the database's branch ref wins
         QCOMPARE(a.sources.size(), 2); // the alloder mirror is still offered
         QCOMPARE(a.sources.all().at(1).ref, alloder(QStringLiteral("42")));
-        QVERIFY(!a.hasUpdate); // no stale check result invents an update for the new variant
+        QVERIFY(!a.update.hasUpdate); // no stale check result invents an update for the new variant
 
         // Switching back to the release ref likewise activates the release variant.
         t.sourceRef = gitlab(QStringLiteral("g/a"));

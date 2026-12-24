@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "core/Types.h"
+#include "application/UpdateService.h"
 
 #include <QAbstractTableModel>
 #include <QDateTime>
@@ -28,97 +28,49 @@ enum class RowPhase {
     Missing,         // tracked in the DB but its folder is gone
 };
 
-// One download source for an addon (an addon may be on several at once).
-struct RowSource {
-    SourceRef ref;
-    QString version; // latest version at this source (may be empty)
-    bool prerelease = false;
-    VersionOrigin versionOrigin = VersionOrigin::Current;
-    std::optional<Revisions> revisions = std::nullopt; // dependency commit SHAs at this source
-    QString revision{}; // main addon commit SHA (branch/deployment sources; empty for releases)
+// Group metadata belongs to the catalog. An installed manifest can have a
+// different title and author even when the source identifies the same addon.
+struct CatalogMetadata {
+    QString name;
+    QString author;
+    QString description;
+    QString previewBody;
+    QString gameVersion;
+    SourceRef metadataSource;
+    QDateTime updatedAt;
+    QDateTime createdAt;
+    QStringList tags;
+    int downloads = 0;
+    int downloadsMonth = 0;
 };
 
-// The download sources known for one addon, and which of them is in use.
-//
-// A class because the two belong together: the active source is always one of
-// the list (or there is none), and a source appears in it once. The row used to
-// keep the list, an index and a copy of the active reference as three public
-// fields that four different places had to remember to update in step.
-class SourceList {
-public:
-    SourceList() = default;
-    // The given sources in order, the first one in use (duplicates collapse).
-    SourceList(std::initializer_list<RowSource> sources)
-    {
-        for (const RowSource &source : sources)
-            add(source);
-    }
+struct RowOperation {
+    RowPhase phase = RowPhase::Idle;
+    QString message;
+    std::optional<int> percent;
+    bool checking = false; // a transient overlay on the last completed check
+};
 
-    [[nodiscard]] const QList<RowSource> &all() const noexcept { return m_sources; }
-    [[nodiscard]] qsizetype size() const noexcept { return m_sources.size(); }
-    [[nodiscard]] bool isEmpty() const noexcept { return m_sources.isEmpty(); }
-    [[nodiscard]] bool contains(const SourceRef &ref) const;
-
-    // A nonempty list can be awaiting the user's choice between tied matches.
-    [[nodiscard]] std::optional<int> activeIndex() const noexcept { return m_active; }
-    void clearChoice() noexcept { m_active.reset(); }
-    // The source in use, or nullptr when there is none.
-    [[nodiscard]] const RowSource *active() const noexcept;
-    // Its reference — an invalid SourceRef when there is none.
-    [[nodiscard]] const SourceRef &activeRef() const noexcept;
-
-    // Add a source at the end. One already listed (same reference) keeps its
-    // place and takes the new version when that is not empty.
-    void add(RowSource source);
-    // Make the source at `index` / with reference `ref` the one in use. False,
-    // changing nothing, when there is no such source.
-    bool activate(int index);
-    bool activate(const SourceRef &ref);
-    // Record the latest version seen at the source in use (no-op when empty).
-    void setActiveVersion(const QString &version);
-    // Reorder by `rank` (lower first, ties keep their order). The source in use
-    // stays the same source.
-    void orderBy(std::function_ref<int(const RowSource &)> rank);
-
-private:
-    QList<RowSource> m_sources;
-    std::optional<int> m_active;
+struct RowSelection {
+    bool sourceChosen = false;
+    bool selected = false;
 };
 
 struct AddonRow {
-    QString name;
-    QString author;
-    QString description;      // catalog description (alloder = HTML); shown in the detail pane
-    QString previewBody;      // short plain summary (fallback when description is empty)
-    QString gameVersion;      // Allods patch the addon targets
-    SourceRef metadataSource; // catalog offer that supplied the description and date
-    QDateTime updatedAt;      // catalog: last updated
-    QDateTime createdAt;      // catalog: first published
-    int downloadsMonth = 0;   // catalog: downloads in the last month
-    QString installedRevision;        // main addon commit SHA on disk (branch installs only)
-    Revisions installedRevisions;     // dependency project -> commit SHA on disk
-    [[nodiscard]] bool updateAvailable() const;
-    [[nodiscard]] QString availableLabel() const;
-    QString installedVersion; // empty for catalog-only rows
-    QString latestVersion;
-    QString message;          // error text / current phase label
-    QString path;
-    SourceList sources;       // all known sources; >1 → a picker in the Source column
-    QStringList tags;
-    int downloads = 0;
-    std::optional<int> percent; // progress of the running operation; absent when unknown
-    RowPhase phase = RowPhase::Idle;
-    bool checking = false;  // overlay only, cancellation reveals the last completed result
-    bool ambiguous = false; // multiple installed folders share the same manifest name
-    bool catalog = false;
-    bool managed = false;
-    bool hasUpdate = false;
-    bool missing = false;  // DB-tracked but folder deleted on disk
-    bool sourceChosen = false; // explicit picker choice, retained across background refresh
-    bool selected = false; // user-ticked checkbox (Installed/Updates tabs)
+    InstalledAddon installed;
+    std::optional<CatalogMetadata> catalog;
+    SourceList sources;
+    UpdateStatus update;
+    RowOperation operation;
+    RowSelection selection;
+    bool ambiguous = false;
+    bool missing = false;
 
-    // The source in use — an invalid SourceRef when the addon has none.
+    [[nodiscard]] const QString &name() const noexcept { return catalog ? catalog->name : installed.name; }
+    [[nodiscard]] const QString &author() const noexcept { return catalog ? catalog->author : installed.author; }
     [[nodiscard]] const SourceRef &source() const noexcept { return sources.activeRef(); }
+    [[nodiscard]] bool updateAvailable() const { return update.available(installed, sources.active()); }
+    [[nodiscard]] QString availableLabel() const;
 };
 
 // The columns of the addon tables, left to right. Qt's model API speaks int, so
@@ -163,6 +115,7 @@ public:
     [[nodiscard]] QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
 
     void setRows(QList<AddonRow> rows);
+    [[nodiscard]] QList<InstalledAddon> inventory() const;
     // The light/dark scheme changed: the colours this model hands out are stale.
     void themeChanged();
     [[nodiscard]] const QList<AddonRow> &rows() const noexcept { return m_rows; }

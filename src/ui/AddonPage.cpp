@@ -51,7 +51,7 @@ protected:
                 return false;
             const auto *model = qobject_cast<const AddonTableModel *>(sourceModel());
             const auto *entry = model ? model->rowAt(row) : nullptr;
-            if (!entry || std::ranges::none_of(entry->sources.all(), [this](const RowSource &item) {
+            if (!entry || std::ranges::none_of(entry->sources.all(), [this](const CatalogOffer &item) {
                     return std::to_underlying(item.ref.type) == m_source;
                 }))
                 return false;
@@ -184,9 +184,9 @@ void AddonPage::buildActions(Kind kind, AddonController *controller)
                 continue;
             if (!row.missing)
                 ++present;
-            if (row.hasUpdate && !row.missing) {
+            if (row.update.hasUpdate && !row.missing) {
                 ++count;
-                if (names.contains(row.name))
+                if (names.contains(row.name()))
                     ++marked;
             }
         }

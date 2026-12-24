@@ -55,7 +55,7 @@ under the same warning set, but is not seen by clang-tidy.
 | X2 | `core/Database` | Two-phase: constructed, then `open()` | It is a member of objects built before the data directory is known, and a constructor cannot report failure without exceptions. Until `open()` succeeds reads return nothing and writes return an error. |
 | X3 | `src/ui/AddonTableModel.h` `Roles` (`NOLINT(cppcoreguidelines-use-enum-class)`) | plain `enum`, not `enum class` | The values extend `Qt::ItemDataRole` (`Qt::UserRole + n`), share one `switch (role)` with it and are passed to `QModelIndex::data(int)`. A scoped enum would be converted at every one of ~60 uses and add nothing. |
 | X1 | `src/ui/AddonDelegate.cpp` (`NOLINT(cppcoreguidelines-pro-type-const-cast)`) | `const_cast<QWidget *>(option.widget)` | `QStyleOptionViewItem::widget` is `const`; `QMenu` needs a non-const parent. Qt API shape. |
-| X5 | `src/ui/BackupCoordinator` | `std::shared_ptr<QTemporaryDir>` for a downloaded preview | The preview and the background restore worker can finish in either order. The worker keeps the directory alive until it has finished reading the ZIP. Releasing the preview only drops the coordinator’s reference. |
+| X5 | `src/application/BackupService` (`Archive::scratch`, filled by `downloadPreview`) | `std::shared_ptr<QTemporaryDir>` for a downloaded preview | The preview and the background restore worker can finish in either order. The worker keeps the directory alive until it has finished reading the ZIP. Releasing the preview only drops the coordinator’s reference. |
 
 ## Check options
 

@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "core/BackupService.h"
-#include "core/RemoteStorage.h" // RemoteConfig
+#include "application/OperationManager.h"
+
+#include "application/BackupService.h"
 
 #include <QCoro/QCoroTask>
 #include <QObject>
 #include <QString>
 #include <QStringList>
-#include <QTemporaryDir>
-#include <memory>
 
 #include <functional>
 #include <stop_token>
@@ -20,7 +19,7 @@ class IHttpClient;
 class TokenStore;
 class Database;
 class AddonTableModel;
-class BusyTracker;
+
 
 // Owns the backup / restore / cloud-storage concern, extracted from
 // AddonController. Holds references to the shared services (the controller is the
@@ -32,7 +31,7 @@ class BackupCoordinator : public QObject {
     Q_OBJECT
 public:
     BackupCoordinator(IHttpClient &http, TokenStore &tokens, Database &db,
-                      AddonTableModel *installed, BusyTracker *busy,
+                      AddonTableModel *installed, OperationManager *busy,
                       std::move_only_function<QString()> addonsRoot, QObject *parent = nullptr);
 
     // Folder backups are written into (default: <Documents>/AllodsAddonBackups).
@@ -49,7 +48,7 @@ public:
     void restore(const QString &zip, std::optional<BackupService::Selection> selection, std::stop_token token);
     void fetchRemoteBackups(std::stop_token token);
     void previewRemote(const QString &name, std::stop_token token);
-    void clearPreview() { m_preview.reset(); }
+    void clearPreview() { ++m_previewGeneration; m_preview = {}; }
 
 signals:
     void status(const QString &msg);
@@ -63,17 +62,18 @@ signals:
 private:
     QCoro::Task<void> doBackup(QStringList names, std::stop_token token);
     QCoro::Task<void> uploadBackup(RemoteConfig remote, QString path, int addonCount, std::stop_token token);
-    QCoro::Task<void> doRestore(QString zip, std::optional<BackupService::Selection> selection, std::stop_token token,
-                                 std::shared_ptr<QTemporaryDir> lifetime);
+    QCoro::Task<void> doRestore(BackupService::Archive archive, std::optional<BackupService::Selection> selection,
+                                 std::stop_token token);
     QCoro::Task<void> doFetchRemoteBackups(std::stop_token token);
     QCoro::Task<void> doPreviewRemote(QString name, std::stop_token token);
 
-    std::shared_ptr<QTemporaryDir> m_preview;
+    BackupService::Archive m_preview;
+    quint64 m_previewGeneration = 0;
     IHttpClient &m_http;
     TokenStore &m_tokens;
     Database &m_db;
     AddonTableModel *m_installed;
-    BusyTracker *m_busy;
+    OperationManager *m_busy;
     std::move_only_function<QString()> m_addonsRoot;
 };
 

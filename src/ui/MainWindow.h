@@ -51,6 +51,7 @@ protected:
 
 private:
     void buildToolbar();
+    void checkRecovery();
     void scheduleStartupCheck();
     // A sortable table over the installed model behind `proxy`, wired for the
     // row actions; shared by the Installed and Updates tabs.
@@ -60,7 +61,7 @@ private:
     void adaptDetail();
     void bindSource(const QPersistentModelIndex &index);
     void runCatalogAction();
-    void chooseBranch(aam::SourceRef source, const QString &installedName = {});
+    void chooseBranch(aam::SourceRef source, QString installedName = {});
     QWidget *buildBrowseTab();
     // Applies the shared table look and returns the delegate it installed.
     static aam::AddonDelegate *configureView(QTableView *view);
