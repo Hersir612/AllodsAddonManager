@@ -70,8 +70,8 @@ signals:
     void catalogNotice(const QString &message);
     // Local thumbnail file paths + a pre-rendered version-history HTML fragment,
     // tagged with the addon name so the UI can drop stale results.
-    void catalogDetailsReady(const QString &name, const QStringList &screenshotPaths,
-                             const QString &versionsHtml);
+    void catalogDetailsReady(const QString &name, const QStringList &screenshotPaths, const QString &versionsHtml,
+                             const AlloderNotice &notice);
 
 private:
     struct CheckedRelease {
@@ -84,12 +84,15 @@ private:
 
     // What the detail pane shows for one addon beyond its catalog row.
     struct Details {
+        QString version;
+        QString revision;
         QStringList screenshotPaths;
         QString versionsHtml;
+        AlloderNotice notice;
     };
 
     QCoro::Task<void> doLoadCatalog(QString query, std::stop_token token);
-    QCoro::Task<void> doFetchCatalogDetails(SourceRef ref, QString name, std::stop_token token);
+    QCoro::Task<void> doFetchCatalogDetails(CatalogOffer offer, QString name, std::stop_token token);
     // Local paths of the screenshots at `urls` (at most kMaxScreenshots),
     // downloading into the cache those that are not there yet.
     QCoro::Task<QStringList> fetchScreenshots(QList<QUrl> urls, std::stop_token token);
@@ -112,7 +115,8 @@ private:
     // Engaged only while the current search may still deliver older snapshots.
     std::optional<QList<CheckedRelease>> m_searchChecks;
     std::stop_source m_detailStop;  // cancels a superseded catalog-detail fetch
-    QHash<QString, Details> m_detailCache; // by addon name, for this session
+    QString m_detailId;
+    QHash<QString, Details> m_detailCache; // by Alloder ID and release, until the next search
 };
 
 } // namespace aam

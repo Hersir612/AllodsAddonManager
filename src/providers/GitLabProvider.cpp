@@ -248,6 +248,21 @@ using namespace Qt::StringLiterals;
         || (ref.projectId == u"30" && ref.host == Defaults::kGitLabBrowseHost);
 }
 
+[[nodiscard]] Result<QJsonArray> treePage(const Result<HttpResponse> &response, qint64 id, const QString &host)
+{
+    if (!response)
+        return std::unexpected(response.error());
+    if (response->status == 404)
+        return QJsonArray{}; // The project may have no src/ or probe/ directory.
+    const auto context = QStringLiteral("GitLab repository tree (%1)").arg(id);
+    if (!response->ok())
+        return std::unexpected(mapHttpError(*response, context, host));
+    const auto doc = QJsonDocument::fromJson(response->body);
+    if (!doc.isArray())
+        return std::unexpected(Error::parse(QStringLiteral("Invalid %1").arg(context)));
+    return doc.array();
+}
+
 [[nodiscard]] bool addonMarker(const QJsonObject &item, QLatin1StringView path)
 {
     const auto file = item.value(u"name").toString();
@@ -404,9 +419,19 @@ HttpRequest GitLabProvider::browseRequest(QUrl url, const BrowseSource &source)
 
 QCoro::Task<Result<std::vector<AddonInfo>>> GitLabProvider::search(QString query, std::stop_token token)
 {
-    std::vector<AddonInfo> out;
+    auto result = co_await searchCatalog(std::move(query), token);
+    if (token.stop_requested())
+        co_return std::unexpected(Error::cancelled());
+    if (result.offers.empty() && !result.warnings.isEmpty())
+        co_return std::unexpected(result.warnings.first());
+    co_return std::move(result.offers);
+}
+
+QCoro::Task<CatalogResult> GitLabProvider::searchCatalog(QString query, std::stop_token token)
+{
+    CatalogResult result;
     if (m_browseHost.isEmpty() || m_browseNamespace.isEmpty())
-        co_return out; // browse not configured
+        co_return result; // browse not configured
     // Every page and probe belongs to the identity that started this search.
     const BrowseSource source{
         .host = m_browseHost,
@@ -431,24 +456,27 @@ QCoro::Task<Result<std::vector<AddonInfo>>> GitLabProvider::search(QString query
     }
     const QString needle = query.trimmed();
     while (response && response->ok() && !token.stop_requested()) {
-        const QJsonArray projects = QJsonDocument::fromJson(response->body).array();
-        if (projects.size() > kProjectPageSize)
+        const auto doc = QJsonDocument::fromJson(response->body);
+        if (!doc.isArray() || doc.array().size() > kProjectPageSize) {
+            result.warnings.append(Error::parse(QStringLiteral("Invalid GitLab project list")));
             break;
-        auto offers = co_await probeProjects(projectsToProbe(projects, source, needle), token);
-        out.append_range(offers | std::views::as_rvalue);
+        }
+        const auto projects = doc.array();
+        auto batch = co_await probeProjects(projectsToProbe(projects, source, needle), token);
+        result.offers.append_range(batch.offers | std::views::as_rvalue);
+        result.warnings.append(std::move(batch.warnings));
 
         if (token.stop_requested() || !hasNextProjectPage(*response, page, projects.size()))
             break;
         response = co_await m_http.get(listProjects(kind, ++page), token);
     }
-    if (token.stop_requested())
-        co_return std::unexpected(Error::cancelled());
-    // A rejected token is the user's to fix and is reported; anything else —
-    // an unreachable host included — is best-effort, so one source that cannot
-    // be reached does not empty the whole catalog.
-    if (response && (response->status == 401 || response->status == 403))
-        co_return std::unexpected(mapHttpError(*response, QStringLiteral("GitLab browse"), source.host));
-    co_return out;
+    if (!token.stop_requested()) {
+        if (!response)
+            result.warnings.append(response.error());
+        else if (!response->ok())
+            result.warnings.append(mapHttpError(*response, QStringLiteral("GitLab browse"), source.host));
+    }
+    co_return result;
 }
 
 std::vector<GitLabProvider::ProjectProbe> GitLabProvider::projectsToProbe(const QJsonArray &projects,
@@ -479,26 +507,30 @@ std::vector<GitLabProvider::ProjectProbe> GitLabProvider::projectsToProbe(const 
     return candidates;
 }
 
-QCoro::Task<std::vector<AddonInfo>> GitLabProvider::probeProjects(std::vector<ProjectProbe> projects,
-                                                               std::stop_token token)
+QCoro::Task<CatalogResult> GitLabProvider::probeProjects(std::vector<ProjectProbe> projects, std::stop_token token)
 {
     constexpr int kParallelProbes = 4;
-    std::vector<AddonInfo> offers;
+    CatalogResult result;
     for (const auto batch : projects | std::views::chunk(kParallelProbes)) {
         if (token.stop_requested())
             break;
-        std::vector<QCoro::Task<std::optional<AddonInfo>>> probes;
+        std::vector<QCoro::Task<ProbeResult>> probes;
         for (auto &project : batch)
             probes.push_back(probeAddon(std::move(project), token));
         for (auto &probe : probes) {
-            if (auto addon = co_await probe)
-                offers.push_back(std::move(*addon));
+            auto addon = co_await probe;
+            if (!addon) {
+                if (!token.stop_requested())
+                    result.warnings.append(std::move(addon).error());
+            } else if (*addon) {
+                result.offers.push_back(std::move(**addon));
+            }
         }
     }
-    co_return offers;
+    co_return result;
 }
 
-QCoro::Task<std::optional<AddonInfo>> GitLabProvider::probeAddon(ProjectProbe project, std::stop_token token)
+QCoro::Task<GitLabProvider::ProbeResult> GitLabProvider::probeAddon(ProjectProbe project, std::stop_token token)
 {
     // What makes a project an addon is an AddonDesc.(UIAddon).xdb manifest in the
     // repo — NOT merely having a GitLab release (non-addon tools cut releases too).
@@ -507,7 +539,10 @@ QCoro::Task<std::optional<AddonInfo>> GitLabProvider::probeAddon(ProjectProbe pr
     if (project.evidence == AddonEvidence::NeedsManifest) {
         if (project.defaultBranch.isEmpty())
             co_return std::nullopt; // empty repo — nothing to probe/install
-        if (!co_await hasAddonManifest(project.source, project.id, project.defaultBranch, token))
+        const auto manifest = co_await hasAddonManifest(project.source, project.id, project.defaultBranch, token);
+        if (!manifest)
+            co_return std::unexpected(manifest.error());
+        if (!*manifest)
             co_return std::nullopt;
     }
 
@@ -522,20 +557,22 @@ QCoro::Task<std::optional<AddonInfo>> GitLabProvider::probeAddon(ProjectProbe pr
                        .arg(apiBase(project.source.host), QString::number(project.id)));
     const auto relRes = co_await m_http.get(browseRequest(url, project.source), token);
     constexpr int kNoSuchRelease = 404;
-    if (relRes && relRes->ok()) {
+    if (!relRes)
+        co_return std::unexpected(relRes.error());
+    if (relRes->ok()) {
         // A 200 that is not a release object (HTML sign-in page, empty tag_name)
         // tells us nothing about the version — do not guess a mode.
         const QJsonDocument doc = QJsonDocument::fromJson(relRes->body);
         const auto tag = doc.isObject() ? doc.object().value(QStringLiteral("tag_name")) : QJsonValue();
         if (!doc.isObject() || !tag.isString() || tag.toString().isEmpty())
-            co_return std::nullopt;
+            co_return std::unexpected(Error::parse(QStringLiteral("Invalid GitLab release for %1").arg(project.path)));
         version = tag.toString();
-    } else if (relRes && relRes->status == kNoSuchRelease) {
+    } else if (relRes->status == kNoSuchRelease) {
         if (project.defaultBranch.isEmpty())
             co_return std::nullopt; // no release and no default branch to fall back to
         ref.branch = project.defaultBranch; // no release → install the default-branch archive
     } else {
-        co_return std::nullopt; // could not tell (timeout, rate limit, 5xx): do not guess a mode
+        co_return std::unexpected(mapHttpError(*relRes, project.path, project.source.host));
     }
 
     AddonInfo a;
@@ -547,7 +584,7 @@ QCoro::Task<std::optional<AddonInfo>> GitLabProvider::probeAddon(ProjectProbe pr
     co_return a;
 }
 
-QCoro::Task<bool> GitLabProvider::hasAddonManifest(BrowseSource source, qint64 id, QString branch, std::stop_token token)
+QCoro::Task<Result<bool>> GitLabProvider::hasAddonManifest(BrowseSource source, qint64 id, QString branch, std::stop_token token)
 {
     // Look for an AddonDesc.(UIAddon).xdb manifest at the shallow, high-yield spots
     // addons actually use: the repo root, or under a conventional source directory
@@ -580,14 +617,14 @@ QCoro::Task<bool> GitLabProvider::hasAddonManifest(BrowseSource source, qint64 i
             if (!pr.path.isEmpty())
                 url += QStringLiteral("&path=") + pr.path;
             const auto res = co_await m_http.get(browseRequest(QUrl(url), source), token);
-            if (!res || !res->ok())
-                break; // unreachable / missing dir / no access → try the next location
-            const QJsonArray arr = QJsonDocument::fromJson(res->body).array();
-            for (const auto &ev : arr | std::views::take(kPageSize)) {
+            const auto arr = treePage(res, id, source.host);
+            if (!arr)
+                co_return std::unexpected(arr.error());
+            for (const auto &ev : *arr | std::views::take(kPageSize)) {
                 if (addonMarker(ev.toObject(), pr.path))
                     co_return true;
             }
-            if (arr.size() != kPageSize)
+            if (arr->size() != kPageSize)
                 break;
         }
     }

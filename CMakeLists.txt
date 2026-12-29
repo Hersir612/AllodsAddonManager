@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-project(allods-addon-manager VERSION 0.10.0 LANGUAGES CXX)
+project(allods-addon-manager VERSION 0.11.0 LANGUAGES CXX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Nothing here is a C++ module. Without this CMake scans every non-Qt target for
@@ -96,12 +96,49 @@ if(NOT AAM_PGO STREQUAL "off")
     endif()
 endif()
 
+option(AAM_BUILD_SERVER "Build the Alloder metadata service" OFF)
+option(AAM_BUILD_CLIENT "Build the desktop manager and CLI" ON)
+option(AAM_BUILD_TESTS "Build the test suite" ON)
+option(AAM_HEADLESS_TESTS_ONLY "Build only the libraries and tests that do not use Qt Widgets" OFF)
+if(AAM_BUILD_TESTS)
+    enable_testing()
+endif()
+if(AAM_BUILD_TESTS AND (AAM_BUILD_SERVER OR (AAM_BUILD_CLIENT AND NOT AAM_HEADLESS_TESTS_ONLY)))
+    # Build the same test framework for native, cross and server-only targets.
+    include(FetchContent)
+    FetchContent_Declare(Catch2
+        URL https://codeload.github.com/catchorg/Catch2/tar.gz/refs/tags/v3.16.1
+        URL_HASH SHA256=d16bd1b8b2364918bd472cb216394acb93bde6784890df0d91bccfb3f28d777d
+        SYSTEM
+        EXCLUDE_FROM_ALL
+    )
+    FetchContent_MakeAvailable(Catch2)
+endif()
+if(AAM_BUILD_SERVER)
+    find_package(LibArchive REQUIRED)
+    find_package(Boost 1.86 CONFIG REQUIRED COMPONENTS json)
+    find_package(OpenSSL REQUIRED)
+    find_package(Threads REQUIRED)
+    add_library(aam_gateway STATIC src/server/Gateway.cpp src/server/ArchiveCache.cpp src/server/Upstream.cpp)
+    target_include_directories(aam_gateway PUBLIC src)
+    target_link_libraries(aam_gateway PUBLIC Boost::json Threads::Threads OpenSSL::SSL OpenSSL::Crypto LibArchive::LibArchive PRIVATE aam_warnings)
+    add_executable(aam-server src/server/Server.cpp)
+    target_link_libraries(aam-server PRIVATE aam_gateway aam_warnings)
+    if(AAM_BUILD_TESTS)
+        add_executable(tst_server tests/server/Gateway.cpp tests/server/Upstream.cpp tests/server/Downloads.cpp)
+        target_link_libraries(tst_server PRIVATE aam_gateway aam_warnings Catch2::Catch2WithMain)
+        add_test(NAME tst_server COMMAND tst_server)
+    endif()
+endif()
+if(NOT AAM_BUILD_CLIENT)
+    return()
+endif()
+
 # --- Qt (public modules only — we deliberately avoid *Private to stay off
 #     Qt patch-version coupling) ---------------------------------------------
 # 6.12 is the floor: the strict-mode tier below, QDirListing and the QSaveFile
 # permission semantics the secret files rely on all date from 6.7–6.12.
 # LinguistTools is optional — without it the build succeeds and the UI stays English.
-option(AAM_HEADLESS_TESTS_ONLY "Build only the libraries and tests that do not use Qt Widgets" OFF)
 if(AAM_HEADLESS_TESTS_ONLY)
     find_package(Qt6 6.12 REQUIRED COMPONENTS Core Network Sql Concurrent)
 else()
@@ -224,7 +261,9 @@ target_link_libraries(aam_providers PUBLIC aam_domain)
 target_link_libraries(aam_providers PRIVATE aam_qt_strict aam_warnings)
 
 # Shared workflows have no dependency on either frontend.
+find_package(LibXml2 REQUIRED)
 qt_add_library(aam_application STATIC
+    src/application/AlloderTerms.cpp
     src/application/AddonEncoding.cpp
     src/application/ProfileService.cpp
     src/application/InventoryService.cpp
@@ -233,16 +272,18 @@ qt_add_library(aam_application STATIC
     src/application/InstallService.cpp
     src/application/UpdateService.cpp
 )
-target_link_libraries(aam_application PUBLIC aam_providers PRIVATE aam_qt_strict aam_warnings)
+target_link_libraries(aam_application PUBLIC aam_providers PRIVATE LibXml2::LibXml2 aam_qt_strict aam_warnings)
 
 if(AAM_HEADLESS_TESTS_ONLY)
-    enable_testing()
-    add_subdirectory(tests)
+    if(AAM_BUILD_TESTS)
+        add_subdirectory(tests)
+    endif()
     return()
 endif()
 
 # --- aam_ui: Qt Widgets UI --------------------------------------------------
 qt_add_library(aam_ui STATIC
+    src/ui/AlloderDialog.cpp
     src/ui/AddonTableModel.cpp
     src/ui/AddonDelegate.cpp
     src/ui/DescriptionBrowser.cpp
@@ -348,8 +389,6 @@ else()
 endif()
 
 # --- Tests (added in milestone M6) -------------------------------------------
-option(AAM_BUILD_TESTS "Build the test suite" ON)
 if(AAM_BUILD_TESTS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt)
-    enable_testing()
     add_subdirectory(tests)
 endif()

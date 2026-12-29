@@ -12,6 +12,8 @@
 #include "ui/AddonTableModel.h"
 #include "ui/AddonEncoding.h"
 #include "application/OperationManager.h"
+#include "application/ProfileService.h"
+#include "application/AlloderTerms.h"
 
 #include <QObject>
 
@@ -63,19 +65,28 @@ public:
     // Look at another addons folder without saving it as the user's choice.
     void useAddonsRootForThisRun(const QString &path);
 
+    [[nodiscard]] QCoro::Task<Result<AlloderTerms>> alloderTerms(std::stop_token token);
+    [[nodiscard]] Result<void> revokeAlloder() { return AlloderTerms::revoke(m_db); }
     [[nodiscard]] CatalogSettings catalogSettings() const;
     [[nodiscard]] GitLabProvider &gitlab() noexcept { return m_registry.gitlab(); }
     void installChoice(const InstallChoice &choice, const QString &rowName);
     [[nodiscard]] Result<void> validatePreferences(
         const CatalogSettings &config,
         CatalogSettings::InvalidAuthors policy = CatalogSettings::InvalidAuthors::Preserve) const;
+    struct ClientEdit {
+        QString root;
+        std::optional<QString> name;
+        QString backupRoot;
+        EncodingMode encoding = EncodingMode::Automatic;
+    };
     [[nodiscard]] Result<void> savePreferences(
-        const CatalogSettings &config, EncodingMode mode,
+        const CatalogSettings &config, const ClientEdit &client,
         CatalogSettings::InvalidAuthors policy = CatalogSettings::InvalidAuthors::Preserve);
     [[nodiscard]] QStringList githubMirrors() const;
     void switchToMirrors(const QStringList &confirmed);
 
     // Folder backups are written into (default: <Documents>/AllodsAddonBackups).
+    [[nodiscard]] QString configuredBackupRoot() const;
     [[nodiscard]] QString backupRoot() const;
     void setBackupRoot(const QString &path);
 
@@ -93,7 +104,7 @@ public slots:
     void bindSource(const QString &name, const QString &input);
     void reinstall(const QString &name);
 
-    void checkForUpdates();
+    void checkForUpdates(std::optional<QString> name = std::nullopt);
     void checkOnStartup();
     void updateAll();
     void updateSelected(const QStringList &names); // install/update only the checkbox-selected addons
@@ -118,6 +129,7 @@ signals:
     void recoveryRequired(const aam::Error &error);
     void busyChanged(bool busy);
     void updateCheckStarted();
+    void manualCheckReady(std::optional<QString> name);
     void profilesChanged();
     void profileActivated();
     void remoteBackupsListed(const QList<WebDavStorage::RemoteFile> &files, const QString &error);
@@ -125,10 +137,11 @@ signals:
     void backupCreated();
     // Result of fetchCatalogDetails(): local thumbnail file paths + a pre-rendered
     // version-history HTML fragment, tagged with the addon name (to drop stale ones).
-    void catalogDetailsReady(const QString &name, const QStringList &screenshotPaths,
-                             const QString &versionsHtml);
+    void catalogDetailsReady(const QString &name, const QStringList &screenshotPaths, const QString &versionsHtml,
+                             const AlloderNotice &notice);
 
 private:
+    void activateClient(const ProfileService::Context &context);
     void loadInitialProfile();
     void selectInitialCandidate();
     void report(const Result<void> &saved); // a failed settings write, to the status bar
@@ -147,7 +160,8 @@ private:
     EncodingMode m_encodingMode = EncodingMode::Cp1251;
     quint64 m_scanGeneration = 0;
     bool m_scanning = false;
-    bool m_checkAfterScan = false;
+    // A full check (nullopt) supersedes all pending individual checks.
+    QList<std::optional<QString>> m_checksAfterScan;
     std::optional<SourceRef> m_pendingCatalogInstall;
     // Concerns extracted from this controller; it stays a facade + composition root
     // and keeps owning the installed model + the rescan/provenance logic.

@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QSaveFile>
 #include <QScopeGuard>
+#include <QUuid>
 
 #include <algorithm>
 #include <numeric>
@@ -20,6 +21,7 @@ using namespace Qt::StringLiterals;
 
 namespace {
 constexpr qint64 kLifetime = 3600; // one hour of cached discovery and update results
+constexpr auto kManualReuse = std::chrono::minutes(1); // coalesce bursts of clicks on the same repository
 constexpr qint64 kMaxRetry = 24 * kLifetime; // a bad header must not lock out future sessions
 constexpr int kReserve = 6; // leave a few queries for manual installs and update checks
 constexpr int kPageSize = 100;
@@ -111,6 +113,10 @@ void GitHubProvider::configure(QStringList authors, QString cacheDir)
         seen.insert(key);
         m_authors << name;
     }
+    if (m_cacheDir != cacheDir) {
+        m_memory.clear();
+        m_lastSaved.clear();
+    }
     m_cacheDir = std::move(cacheDir);
     if (!m_cacheDir.isEmpty() && !QDir().mkpath(m_cacheDir))
         m_cacheDir.clear(); // read-only location: retain this session's cache in memory
@@ -122,12 +128,16 @@ QString GitHubProvider::cacheFile(const QString &path) const
     return QDir(m_cacheDir).filePath(QString::fromLatin1(key.toHex()) + u".json"_s);
 }
 
-std::optional<GitHubProvider::CachedList> GitHubProvider::cached(const QString &path) const
+std::optional<GitHubProvider::CachedList> GitHubProvider::cached(const QString &path, const ListingStamp *expected) const
 {
     QJsonDocument doc = m_memory.value(path.toLower());
     if (doc.isNull() && !m_cacheDir.isEmpty())
         doc = readCache(cacheFile(path));
     const auto data = doc.object();
+    // Another process may have replaced this endpoint's disk cache. A manual
+    // timestamp applies only to the exact listing this provider saved.
+    if (expected && data.value(u"record"_s).toString() != expected->recordId)
+        return {};
     const auto now = QDateTime::currentSecsSinceEpoch();
     const auto saved = data.value(u"time"_s).toInteger();
     if (saved <= 0 || saved > now)
@@ -139,9 +149,10 @@ std::optional<GitHubProvider::CachedList> GitHubProvider::cached(const QString &
     return CachedList{.items = items.toArray(), .origin = stale ? VersionOrigin::StaleCache : VersionOrigin::Current};
 }
 
-Result<void> GitHubProvider::save(const QString &path, const QJsonArray &data)
+Result<void> GitHubProvider::save(const QString &path, const QJsonArray &data, ListingStamp stamp)
 {
-    const QJsonDocument doc(QJsonObject{{u"time"_s, QDateTime::currentSecsSinceEpoch()}, {u"items"_s, data}});
+    const QJsonDocument doc(QJsonObject{{u"time"_s, QDateTime::currentSecsSinceEpoch()},
+                                        {u"record"_s, stamp.recordId}, {u"items"_s, data},});
     const auto bytes = doc.toJson(QJsonDocument::Compact);
     if (bytes.size() > kCacheBytes)
         return std::unexpected(invalidResponse());
@@ -149,7 +160,7 @@ Result<void> GitHubProvider::save(const QString &path, const QJsonArray &data)
     // costs an extra request if a very large check revisits a repo.
     if (m_lastSaved.size() >= qsizetype{kPageSize} * kMaxPages)
         m_lastSaved.clear();
-    m_lastSaved.insert(path.toLower(), std::chrono::steady_clock::now());
+    m_lastSaved.insert(path.toLower(), std::move(stamp));
     if (!m_cacheDir.isEmpty()) {
         QSaveFile file(cacheFile(path));
         if (file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit()) {
@@ -163,7 +174,12 @@ Result<void> GitHubProvider::save(const QString &path, const QJsonArray &data)
 
 GitHubProvider::Operation GitHubProvider::start(std::stop_token token) const
 {
-    return {.credential = m_tokens.token(Defaults::kGitHubHost).toUtf8(), .token = std::move(token)};
+    const auto credential = m_tokens.token(Defaults::kGitHubHost).toUtf8();
+    return {
+        .credential = credential,
+        .account = QCryptographicHash::hash(credential, QCryptographicHash::Sha256),
+        .token = std::move(token),
+    };
 }
 
 QCoro::Task<void> GitHubProvider::waitForChange(std::stop_token token)
@@ -186,7 +202,7 @@ QCoro::Task<Result<QJsonDocument>> GitHubProvider::request(QString path, Purpose
 
     // A settings change may overlap the last requests for the old account.
     // Keep distinct budgets without retaining tokens after the operation.
-    auto key = QCryptographicHash::hash(operation.credential, QCryptographicHash::Sha256);
+    auto key = operation.account;
     key.append(purpose == Purpose::Search ? 'S' : 'C');
     const auto now = QDateTime::currentSecsSinceEpoch();
     m_budgets.removeIf([now](const QHash<QByteArray, Budget>::iterator &entry) {
@@ -269,7 +285,7 @@ Result<QJsonDocument> GitHubProvider::parseResponse(const HttpResponse &res, Bud
 }
 
 QCoro::Task<Result<QJsonArray>> GitHubProvider::list(QString path, Purpose purpose, Operation operation,
-                                                     CheckStart since)
+                                                     std::optional<CheckStart> since)
 {
     // One writer per endpoint even when startup checks overlap a catalog refresh.
     const QString key = path.toLower();
@@ -277,23 +293,46 @@ QCoro::Task<Result<QJsonArray>> GitHubProvider::list(QString path, Purpose purpo
         co_await waitForChange(operation.token);
     if (operation.token.stop_requested())
         co_return std::unexpected(Error::cancelled());
-    const auto hit = m_lastSaved.value(key, CheckStart::min()) >= since ? cached(path) : std::nullopt;
-    if (hit && hit->origin == VersionOrigin::Current)
-        co_return hit->items;
+    const auto previous = m_lastSaved.constFind(key);
+    const bool share = since && previous != m_lastSaved.cend() && previous->account == operation.account
+        && (previous->savedAt >= *since || (previous->manual && previous->savedAt + kManualReuse > *since));
+    // Direct installs still resolve the current tag even when releases are cached.
+    const bool reuse = !since ? purpose != Purpose::LatestTag : share;
+    if (reuse) {
+        const auto hit = cached(path, share ? &previous.value() : nullptr);
+        if (hit && hit->origin == VersionOrigin::Current)
+            co_return hit->items;
+    }
     m_pending.insert(key);
     const auto done = qScopeGuard([this, key] {
         m_pending.remove(key);
         emit m_requests.finished();
     });
 
+    auto items = co_await fetchPages(path, purpose, operation);
+    if (!items)
+        co_return std::unexpected(items.error());
+    if (purpose == Purpose::LatestTag
+        && (items->isEmpty() || items->first().toObject().value(u"name"_s).toString().isEmpty()))
+        co_return items;
+    const ListingStamp stamp{.savedAt = std::chrono::steady_clock::now(), .account = operation.account,
+                             .recordId = QUuid::createUuid().toString(QUuid::Id128),};
+    if (const auto saved = save(path, *items, stamp); !saved)
+        co_return std::unexpected(saved.error());
+    co_return items;
+}
+
+QCoro::Task<Result<QJsonArray>> GitHubProvider::fetchPages(QString path, Purpose purpose, Operation operation)
+{
     QJsonArray items;
     qint64 bytesLeft = kCacheBytes;
+    const bool latestTag = purpose == Purpose::LatestTag;
     for (int page = 1; page <= kMaxPages; ++page) {
-        const auto url = path + u"?per_page=%1&page=%2"_s.arg(kPageSize).arg(page);
+        const auto url = latestTag ? path + u"?per_page=1" : path + u"?per_page=%1&page=%2"_s.arg(kPageSize).arg(page);
         const auto doc = co_await request(url, purpose, operation);
         if (!doc)
             co_return std::unexpected(doc.error());
-        if (!doc->isArray() || !validEntries(doc->array(), kPageSize))
+        if (!doc->isArray() || !validEntries(doc->array(), latestTag ? 1 : kPageSize))
             co_return std::unexpected(invalidResponse());
         bytesLeft = std::saturating_sub(bytesLeft, qint64{doc->toJson(QJsonDocument::Compact).size()});
         if (bytesLeft < 0)
@@ -304,11 +343,8 @@ QCoro::Task<Result<QJsonArray>> GitHubProvider::list(QString path, Purpose purpo
             if (!o.value(u"draft"_s).toBool() && !o.value(u"private"_s).toBool())
                 items.append(compactEntry(o));
         }
-        if (entries.size() < kPageSize) {
-            if (const auto saved = save(path, items); !saved)
-                co_return std::unexpected(saved.error());
+        if (latestTag || entries.size() < kPageSize)
             co_return items;
-        }
     }
     co_return std::unexpected(Error::parse(QCoreApplication::translate(
         "GitHubProvider", "GitHub pagination limit exceeded")));

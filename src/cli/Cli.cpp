@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "cli/Cli.h"
+#include "core/AlloderProtocol.h"
 
+#include "application/AlloderTerms.h"
 #include "application/BackupService.h"
 #include "application/InstallService.h"
 #include "application/InventoryService.h"
@@ -49,6 +51,37 @@
 #endif
 
 namespace aam::cli {
+
+std::expected<InstallOptions, ExitCode> parseInstallOptions(const QStringList &args)
+{
+    constexpr auto prefix = QLatin1StringView("--accept-alloder-terms=");
+    const auto usage = std::unexpected(ExitCode::Usage);
+    InstallOptions options;
+    QStringList positional;
+    for (const auto &arg : args) {
+        if (arg == QLatin1StringView("--cp1251")) {
+            options.cp1251 = true;
+        } else if (arg.startsWith(prefix)) {
+            if (!options.acceptedDigest.isEmpty())
+                return usage;
+            const auto digest = arg.sliced(prefix.size());
+            if (digest.size() != alloder::kDigestHexLength || !std::ranges::all_of(digest, [](QChar c) {
+                    return (c >= u'0' && c <= u'9') || (c >= u'a' && c <= u'f');
+                }))
+                return usage;
+            options.acceptedDigest = digest;
+        } else if (arg.startsWith(QLatin1StringView("--")) || arg.trimmed().isEmpty()) {
+            return usage;
+        } else {
+            positional.append(arg);
+        }
+    }
+    if (positional.size() != 2)
+        return usage;
+    options.input = positional.first();
+    options.addonsRoot = positional.last();
+    return options;
+}
 
 namespace {
 
@@ -298,6 +331,34 @@ QCoro::Task<ExitCode> cloudRestoreTask(aam::IHttpClient *http, aam::RemoteConfig
     co_return runRestore(archive->path, addonsRoot, {});
 }
 
+void printAlloder(QTextStream &out, const AlloderNotice &notice)
+{
+    out << "Alloder.ru: " << notice.title << " (ID " << notice.addonId << ", " << notice.version
+        << ")\nFile revision: " << notice.revision << "\nAuthor: " << notice.author << "\nLicense: "
+        << (notice.license.isEmpty() ? QStringLiteral("Not specified. Rights belong to the author.") : notice.license)
+        << "\n";
+}
+
+void printTerms(QTextStream &out, const AlloderTerms &terms)
+{
+    out << AlloderTerms::source().toString() << "  " << terms.edition << "\n\n"
+        << terms.text << "\n\nTo accept this edition, add --accept-alloder-terms=" << terms.digest
+        << " to --install.\n";
+}
+
+ExitCode showTerms([[maybe_unused]] const QStringList &args)
+{
+    QNetworkClient http;
+    const auto terms = QCoro::waitFor(AlloderTerms::fetch(&http));
+    QTextStream out(stdout);
+    if (!terms) {
+        out << terms.error().message << "\n";
+        return ExitCode::FetchFailed;
+    }
+    printTerms(out, *terms);
+    return ExitCode::Ok;
+}
+
 // Headless dev command: `--latest <url-or-ref>`. Resolves the input through the
 // provider registry and prints the latest release + assets. Exercises the async
 // net stack end-to-end against the live source.
@@ -324,6 +385,8 @@ QCoro::Task<ExitCode> latestTask(aam::ProviderRegistry *reg, QString input)
         co_return ExitCode::FetchFailed;
     }
     out << "Latest version: " << relE->version << (relE->prerelease ? " (pre-release)" : "") << "\n";
+    if (relE->alloder)
+        printAlloder(out, *relE->alloder);
     if (relE->publishedAt.isValid())
         out << "Published:      " << relE->publishedAt.toString(Qt::ISODate) << "\n";
     out << "Assets (" << relE->assets.size() << "):\n";
@@ -361,6 +424,9 @@ QCoro::Task<ExitCode> browseTask(aam::ProviderRegistry *reg, QString query)
                 out << " (built-in)";
             else if (info.versionOrigin == aam::VersionOrigin::StaleCache)
                 out << " (stale cache)";
+            if (info.sourceRef.type == SourceType::Alloder)
+                out << " author=" << info.author << " license="
+                    << (info.license.isEmpty() ? QStringLiteral("unspecified") : info.license.simplified());
             out << "]";
         }
         out << "\n";
@@ -396,12 +462,41 @@ QCoro::Task<ExitCode> matchAlloderTask(aam::ProviderRegistry *reg, QString name,
     co_return ExitCode::Ok;
 }
 
+QCoro::Task<std::expected<AlloderApproval, ExitCode>> approveAlloder(IHttpClient *http, Database *db, QString digest)
+{
+    QTextStream out(stdout);
+    const auto terms = co_await AlloderTerms::fetch(http);
+    if (!terms) {
+        out << terms.error().message << "\n";
+        co_return std::unexpected(ExitCode::FetchFailed);
+    }
+    if (!digest.isEmpty()) {
+        if (digest != terms->digest) {
+            printTerms(out, *terms);
+            co_return std::unexpected(ExitCode::InstallFailed);
+        }
+        if (const auto saved = terms->accept(*db); !saved) {
+            out << saved.error().message << "\n";
+            co_return std::unexpected(ExitCode::Failed);
+        }
+    }
+    auto approval = AlloderApproval::check(*db, *terms);
+    if (!approval) {
+        printTerms(out, *terms);
+        out << approval.error().message << "\n";
+        co_return std::unexpected(ExitCode::InstallFailed);
+    }
+    co_return *approval;
+}
+
 // Headless dev command: `--install <input> <addonsRoot> [--cp1251]`. Resolves
 // the latest release and installs it end-to-end (download -> validate ->
 // extract -> atomic swap -> DB record).
 QCoro::Task<ExitCode> installTask(aam::ProviderRegistry *reg, aam::IHttpClient *http, aam::Database *db,
-                             QString input, QString addonsRoot, aam::TextEncoding encoding)
+                                 InstallOptions options, aam::TextEncoding encoding)
 {
+    const auto &input = options.input;
+    const auto &addonsRoot = options.addonsRoot;
     QTextStream out(stdout);
     aam::ISourceProvider *p = reg->resolve(input);
     if (!p) {
@@ -428,6 +523,21 @@ QCoro::Task<ExitCode> installTask(aam::ProviderRegistry *reg, aam::IHttpClient *
         co_return ExitCode::InstallFailed;
     }
     InstallService::Events events;
+    std::optional<ReleaseInfo> preview;
+    if (refE->type == SourceType::Alloder) {
+        auto release = co_await p->fetchLatest(*refE);
+        if (!release || !release->alloder) {
+            out << (release ? QStringLiteral("Missing Alloder metadata") : release.error().message) << "\n";
+            co_return ExitCode::FetchFailed;
+        }
+        printAlloder(out, *release->alloder);
+        preview = std::move(*release);
+        out.flush();
+        auto approval = co_await approveAlloder(http, db, options.acceptedDigest);
+        if (!approval)
+            co_return approval.error();
+        events.alloder = *approval;
+    }
     events.resolved = [&](const ReleaseInfo &release) {
         out << "Installing " << sourceTypeName(p->type()) << " " << refE->displayId()
             << " " << release.version << (release.prerelease ? " (pre-release)" : "") << " -> " << addonsRoot
@@ -442,7 +552,8 @@ QCoro::Task<ExitCode> installTask(aam::ProviderRegistry *reg, aam::IHttpClient *
             out << " " << *progress.percent << "%";
         out << "]\n";
     };
-    const auto outE = co_await InstallService::execute(Installer(*http, *db), p, std::move(request), {}, std::move(events));
+    const auto outE = co_await InstallService::execute(Installer(*http, *db), p, std::move(request), std::move(preview),
+                                                       std::move(events));
     if (!outE) {
         const auto &[stage, error] = outE.error();
         if (stage == InstallService::Stage::Fetch) {
@@ -640,21 +751,23 @@ ExitCode setToken(const QStringList &args)
 ExitCode install(const QStringList &args)
 {
     QTextStream out(stdout);
+    auto options = parseInstallOptions(args);
+    if (!options) {
+        out << "Expected a source, an Addons directory and optional --cp1251 or --accept-alloder-terms=<hash>.\n";
+        return options.error();
+    }
     aam::Database db;
-    if (args.at(1).trimmed().isEmpty())
-        return ExitCode::Usage;
-    if (!openAppDatabase(db, out, args.at(1)))
+    if (!openAppDatabase(db, out, options->addonsRoot))
         return ExitCode::Failed;
-    // The flag may stand anywhere on the command line, before the command too.
-    const bool cp1251 = QCoreApplication::arguments().contains(QStringLiteral("--cp1251"));
     const auto context = ProfileService::current(db);
     if (!context) {
         out << context.error().message << "\n";
         return ExitCode::Failed;
     }
-    const auto encoding = cp1251 ? TextEncoding::Cp1251 : context->encoding;
+    options->addonsRoot = context->root;
+    const auto encoding = options->cp1251 ? TextEncoding::Cp1251 : context->encoding;
     return withProviders([&](aam::ProviderRegistry &registry, aam::IHttpClient &http) {
-        return QCoro::waitFor(installTask(&registry, &http, &db, args.at(0), context->root, encoding));
+        return QCoro::waitFor(installTask(&registry, &http, &db, std::move(*options), encoding));
     });
 }
 
@@ -720,7 +833,11 @@ constexpr std::array kCommands = {
                     return QCoro::waitFor(matchAlloderTask(&registry, arg(a, 0), arg(a, 1), arg(a, 2)));
                 });
             },},
-    Command{.option = "--install", .requiredArgs = 2, .usage = "--install <url-or-ref> <addonsRoot> [--cp1251]", .run = install},
+    Command{.option = "--alloder-terms", .run = showTerms},
+    Command{.option = "--install",
+            .requiredArgs = 2,
+            .usage = "--install <url-or-ref> <addonsRoot> [--cp1251] [--accept-alloder-terms=<hash>]",
+            .run = install,},
 };
 
 // Every option names exactly one command: a duplicate would make the second
@@ -754,7 +871,14 @@ std::optional<ExitCode> runCommand(int argc, char **argv)
     // the one after the command's option onwards.
     const QStringList all = QCoreApplication::arguments();
     const QString option = QString::fromLatin1(command->option.data(), static_cast<qsizetype>(command->option.size()));
-    const QStringList args = all.mid(all.indexOf(option) + 1);
+    const auto position = all.indexOf(option);
+    QStringList args = all.mid(position + 1);
+    // Keep support for flags before --install without treating flags as paths.
+    if (command->run == install) {
+        for (const auto &prefixArg : all.mid(1, position - 1))
+            if (prefixArg == QLatin1StringView("--cp1251") || prefixArg.startsWith(QLatin1StringView("--accept-alloder-terms=")))
+                args.append(prefixArg);
+    }
     if (args.size() < command->requiredArgs) {
         QTextStream(stdout) << "usage: "
                             << QString::fromLatin1(command->usage.data(), static_cast<qsizetype>(command->usage.size()))

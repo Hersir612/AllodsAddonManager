@@ -600,6 +600,10 @@ You can change this later in Settings.</source>
 <context>
     <name>aam::BackupCoordinator</name>
     <message>
+        <source>Choose a ZIP location outside the selected Addons and Configs folders.</source>
+        <translation>Выберите место для ZIP вне выбранных папок аддонов и настроек в Addons и Configs.</translation>
+    </message>
+    <message>
         <location filename="../src/ui/BackupCoordinator.cpp" line="73"/>
         <source>Could not save the cloud settings: %1</source>
         <translation>Не удалось сохранить настройки облака: %1</translation>
@@ -1051,6 +1055,22 @@ You can change this later in Settings.</source>
         <source>Next</source>
         <translation>Вперёд</translation>
     </message>
+    <message>
+        <source>Alloder.ru · Author: %1 · License: %2</source>
+        <translation>Alloder.ru · Автор: %1 · Лицензия: %2</translation>
+    </message>
+    <message>
+        <source>Details unavailable</source>
+        <translation>Информация пока недоступна</translation>
+    </message>
+    <message>
+        <source>Not specified</source>
+        <translation>Не указана. Права принадлежат автору.</translation>
+    </message>
+    <message>
+        <source>License</source>
+        <translation>Лицензия</translation>
+    </message>
 </context>
 <context>
     <name>aam::CatalogService</name>
@@ -1091,6 +1111,26 @@ You can change this later in Settings.</source>
 </context>
 <context>
     <name>aam::InstallCoordinator</name>
+    <message>
+        <source>The Alloder file changed. Review the current release and try again.</source>
+        <translation>Файл на Alloder.ru изменился. Проверьте текущий выпуск и повторите попытку.</translation>
+    </message>
+    <message>
+        <source>Alloder.ru download limit reached. Try again later.</source>
+        <translation>Достигнут лимит скачиваний Alloder.ru. Повторите попытку позже.</translation>
+    </message>
+    <message>
+        <source>The Alloder download was refused (HTTP 429). Try again in a minute.</source>
+        <translation>Скачивание с Alloder.ru отклонено (HTTP 429). Повторите попытку через минуту.</translation>
+    </message>
+    <message>
+        <source>Alloder.ru user agreement is no longer accepted. Confirm it again before downloading.</source>
+        <translation>Согласие с условиями Alloder.ru больше не действует. Примите соглашение перед скачиванием.</translation>
+    </message>
+    <message>
+        <source>Alloder.ru request limit reached. Try again later.</source>
+        <translation>Достигнут лимит запросов к Alloder.ru. Повторите попытку позже.</translation>
+    </message>
     <message>
         <location filename="../src/ui/InstallCoordinator.cpp" line="50"/>
         <source>Downloading %1</source>
@@ -1182,6 +1222,22 @@ You can change this later in Settings.</source>
         <location filename="../src/ui/InstallCoordinator.cpp" line="535"/>
         <source>%1 was skipped: another install is still running</source>
         <translation>%1 пропущен: другая установка ещё выполняется</translation>
+    </message>
+    <message>
+        <source>Alloder.ru updates skipped.</source>
+        <translation>Обновления с Alloder.ru пропущены.</translation>
+    </message>
+    <message>
+        <source>The Alloder download was refused (HTTP %1). Installed files were preserved.</source>
+        <translation>Скачивание с Alloder.ru отклонено (HTTP %1). Установленные файлы сохранены.</translation>
+    </message>
+    <message>
+        <source>Cannot load the current Alloder.ru agreement. Download cancelled.</source>
+        <translation>Не удалось загрузить актуальное соглашение Alloder.ru. Скачивание отменено.</translation>
+    </message>
+    <message>
+        <source>Missing Alloder.ru metadata.</source>
+        <translation>Не удалось получить сведения об аддоне с Alloder.ru.</translation>
     </message>
 </context>
 <context>
@@ -1634,6 +1690,77 @@ Replace the saved GitHub author list with the list shown in Sources?</source>
     <message>
         <source>Delete the records for %1 now? Game files and backups will be kept.</source>
         <translation>Удалить записи для %1 сейчас? Файлы игры и резервные копии сохранятся.</translation>
+    </message>
+    <message>
+        <source>Cannot load the current user agreement.</source>
+        <translation>Не удалось загрузить актуальное соглашение.</translation>
+    </message>
+    <message>
+        <source>Alloder.ru</source>
+        <translation>Alloder.ru</translation>
+    </message>
+    <message>
+        <source>Consent withdrawn</source>
+        <translation>Согласие отозвано</translation>
+    </message>
+    <message>
+        <source>Withdraw consent</source>
+        <translation>Отозвать согласие</translation>
+    </message>
+    <message>
+        <source>View user agreement…</source>
+        <translation>Показать соглашение…</translation>
+    </message>
+</context>
+<context>
+    <name>aam::AlloderDialog</name>
+    <message>
+        <source>I have read and accept the Alloder.ru user agreement.</source>
+        <translation>Я прочитал и принимаю пользовательское соглашение Alloder.ru.</translation>
+    </message>
+    <message>
+        <source>Accept and download</source>
+        <translation>Принять и скачать</translation>
+    </message>
+    <message>
+        <source>Download</source>
+        <translation>Скачать</translation>
+    </message>
+    <message>
+        <source>Source: &lt;a href="https://alloder.ru/terms"&gt;Alloder.ru&lt;/a&gt; · %1</source>
+        <translation>Источник: &lt;a href="https://alloder.ru/terms"&gt;Alloder.ru&lt;/a&gt; · %1</translation>
+    </message>
+    <message>
+        <source>Install from Alloder.ru</source>
+        <translation>Установка с Alloder.ru</translation>
+    </message>
+    <message>
+        <source>Alloder.ru user agreement</source>
+        <translation>Пользовательское соглашение Alloder.ru</translation>
+    </message>
+    <message>
+        <source>%1
+Author: %2
+License: %3</source>
+        <translation>%1
+Автор: %2
+Лицензия: %3</translation>
+    </message>
+    <message>
+        <source>Details unavailable</source>
+        <translation>Информация пока недоступна</translation>
+    </message>
+    <message>
+        <source>
+ID: %1 · Version: %2
+File revision: %3</source>
+        <translation>
+ID: %1 · Версия: %2
+Ревизия файла: %3</translation>
+    </message>
+    <message>
+        <source>Not specified. Rights belong to the author.</source>
+        <translation>Не указана. Права принадлежат автору.</translation>
     </message>
 </context>
 </TS>

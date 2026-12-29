@@ -35,6 +35,8 @@ struct HttpRequest {
     std::chrono::milliseconds timeout{std::chrono::seconds(30)};
     std::optional<qint64> maxResponseBytes = std::nullopt; // buffered GET only
 
+    bool rejectRedirects = false;
+
     void setHeader(QByteArray n, QByteArray v) { headers.push_back({.name = std::move(n), .value = std::move(v)}); }
     void setCredential(QByteArray n, QByteArray v)
     {

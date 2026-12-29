@@ -4,6 +4,8 @@
 #include "ui/AddonTableModel.h"
 #include "ui/CatalogAction.h"
 #include "ui/DescriptionBrowser.h"
+#include "ui/AlloderDialog.h"
+#include "ui/QtChild.h"
 
 #include <QDialog>
 #include <QImageReader>
@@ -27,7 +29,10 @@ QString catalogActionLabel(CatalogAction action)
     return action == CatalogAction::Update ? CatalogCard::tr("Update") : CatalogCard::tr("Reinstall");
 }
 
-CatalogCard::CatalogCard(QWidget *parent) : QWidget(parent)
+CatalogCard::CatalogCard(QWidget *parent)
+    : QWidget(parent)
+    , m_license(makeQtChild<DescriptionBrowser>(*this))
+    , m_licenseLabel(makeQtChild<QLabel>(*this))
 {
     auto *detailLayout = new QVBoxLayout(this);
     detailLayout->setContentsMargins(0, 0, 0, 0);
@@ -47,6 +52,10 @@ CatalogCard::CatalogCard(QWidget *parent) : QWidget(parent)
     connect(m_catalogAction, &QPushButton::clicked, this, &CatalogCard::actionRequested);
     header->addWidget(m_catalogAction);
     detailLayout->addLayout(header);
+    m_licenseLabel->setTextFormat(Qt::PlainText);
+    m_licenseLabel->setWordWrap(true);
+    m_licenseLabel->hide();
+    detailLayout->addWidget(m_licenseLabel);
     m_detailTabs = new QTabWidget(this);
     detailLayout->addWidget(m_detailTabs, 1);
     m_browseDetail = new DescriptionBrowser(this);
@@ -67,6 +76,8 @@ CatalogCard::CatalogCard(QWidget *parent) : QWidget(parent)
     m_detailTabs->addTab(m_browseShots, tr("Screenshots"));
     m_history = new DescriptionBrowser(this);
     m_detailTabs->addTab(m_history, tr("History"));
+    m_detailTabs->addTab(m_license, tr("License"));
+    m_detailTabs->setTabVisible(3, false);
     m_detailTabs->setTabEnabled(1, false);
     m_detailTabs->setTabEnabled(2, false);
 }
@@ -83,6 +94,21 @@ void CatalogCard::clearShots()
     m_detailTabs->setTabEnabled(1, false);
 }
 
+void CatalogCard::showLicense(const AlloderNotice &notice)
+{
+    auto summary = notice.license.section(QLatin1Char('\n'), 0, 0);
+    if (notice.licenseState == LicenseState::Pending)
+        summary = tr("Details unavailable");
+    else if (summary.isEmpty())
+        summary = tr("Not specified");
+    constexpr qsizetype kCaptionLength = 80;
+    const auto caption = summary.size() > kCaptionLength ? summary.left(kCaptionLength) + QStringLiteral("…") : summary;
+    m_licenseLabel->setText(tr("Alloder.ru · Author: %1 · License: %2").arg(notice.author, caption));
+    m_licenseLabel->show();
+    m_license->setPlainText(AlloderDialog::licenseText(notice));
+    m_detailTabs->setTabVisible(3, true);
+}
+
 void CatalogCard::showRow(const AddonRow *r, bool branchPicker)
 {
     m_branch->setVisible(branchPicker && r != nullptr && !r->ambiguous && r->source().type == SourceType::GitLab);
@@ -90,6 +116,10 @@ void CatalogCard::showRow(const AddonRow *r, bool branchPicker)
     clearShots();
     m_detailTabs->setTabEnabled(2, false);
     m_history->clear();
+    m_selectedAlloderId.clear();
+    m_licenseLabel->hide();
+    m_license->clear();
+    m_detailTabs->setTabVisible(3, false);
     m_catalogAction->hide();
     m_catalogInfo->clear();
     if (!r || !r->catalog) {
@@ -98,6 +128,11 @@ void CatalogCard::showRow(const AddonRow *r, bool branchPicker)
         return;
     }
     m_selectedBrowseName = r->name();
+    if (const auto *alloder = r->alloderOffer()) {
+        m_selectedAlloderId = alloder->ref.addonId;
+        if (alloder->alloder)
+            showLicense(*alloder->alloder);
+    }
     m_catalogInfo->setText(QStringList{r->name(), r->source().displayId(), r->availableLabel()}.join(QStringLiteral("  ·  ")));
     if (!r->ambiguous) {
         m_catalogAction->setText(catalogActionLabel(catalogAction(r->operation.phase, r->update.hasUpdate)));
@@ -135,11 +170,13 @@ void CatalogCard::showRow(const AddonRow *r, bool branchPicker)
     m_browseDetail->verticalScrollBar()->setValue(scroll);
 }
 
-void CatalogCard::showDetails(const QString &name, const QStringList &screenshotPaths,
-                                       const QString &versionsHtml)
+void CatalogCard::showDetails(const QString &name, const QStringList &screenshotPaths, const QString &versionsHtml,
+                              const AlloderNotice &notice)
 {
-    if (name != m_selectedBrowseName) // a different row is selected now — drop it
+    if (name != m_selectedBrowseName || notice.addonId != m_selectedAlloderId)
         return;
+    if (!notice.title.isEmpty())
+        showLicense(notice);
     if (!versionsHtml.isEmpty())
         m_history->setHtml(versionsHtml);
     m_detailTabs->setTabEnabled(2, !versionsHtml.isEmpty());

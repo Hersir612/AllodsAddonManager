@@ -38,3 +38,17 @@ aam_test(tst_database aam_domain)
 aam_test(tst_application aam_application)
 aam_test(tst_installservice aam_application)
 aam_test(tst_backup_application aam_application)
+
+# Catch2 shares one QApplication. Native CTest and the Wine run use the same cases.
+if(NOT AAM_HEADLESS_TESTS_ONLY)
+    add_executable(alloder_checks
+        catch/Main.cpp
+        catch/AlloderClient.cpp
+        catch/AlloderBatch.cpp
+    )
+    target_include_directories(alloder_checks PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(alloder_checks PRIVATE
+        aam_ui aam_cli aam_qt_strict aam_warnings Catch2::Catch2)
+    add_test(NAME alloder_checks COMMAND alloder_checks)
+    set_tests_properties(alloder_checks PROPERTIES TIMEOUT 90 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()

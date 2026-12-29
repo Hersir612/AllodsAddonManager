@@ -5,9 +5,8 @@
 // app stages the verified new files into `--src`, then spawns this helper and
 // exits. This process:
 //   1. waits for the parent (`--pid`) to terminate so its files unlock,
-//   2. copies every staged file over the install tree at `--dst` (retrying on the
-//      file lock, like tdesktop's CopyFile loop),
-//   3. optionally relaunches `--dst\<--exe>` and exits.
+//   2. replaces files at `--dst` with the main EXE last, rolling back on failure,
+//   3. optionally relaunches `--dst\<--exe>` after success or a clean rollback.
 //
 // Pure Win32 + wide paths, no Qt — it must keep running while the app it replaces
 // is gone, and stay tiny and dependency-free. Trust boundary: signatures were
@@ -20,13 +19,21 @@
 
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cwchar>
+#include <expected>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -67,7 +74,15 @@ public:
 
     [[nodiscard]] bool valid() const noexcept { return m_handle != INVALID_HANDLE_VALUE; }
     [[nodiscard]] const WIN32_FIND_DATAW &entry() const noexcept { return m_data; }
-    [[nodiscard]] bool next() noexcept { return FindNextFileW(m_handle, &m_data) != 0; }
+    [[nodiscard]] std::expected<bool, DWORD> next() noexcept
+    {
+        if (FindNextFileW(m_handle, &m_data))
+            return true;
+        const DWORD error = GetLastError();
+        if (error == ERROR_NO_MORE_FILES)
+            return false;
+        return std::unexpected(error);
+    }
 
 private:
     WIN32_FIND_DATAW m_data{};
@@ -126,22 +141,6 @@ void waitForProcess(DWORD pid)
     return r;
 }
 
-void ensureDir(const std::wstring &path)
-{
-    // Create every component of `path` (a directory).
-    std::wstring acc;
-    for (std::size_t i = 0; i <= path.size(); ++i) {
-        if (i == path.size() || path[i] == L'\\' || path[i] == L'/') {
-            if (!acc.empty() && acc.back() != L':')
-                CreateDirectoryW(acc.c_str(), nullptr);
-            if (i < path.size())
-                acc += L'\\';
-        } else {
-            acc += path[i];
-        }
-    }
-}
-
 [[nodiscard]] bool isDirectory(const std::wstring &path) noexcept
 {
     const DWORD attrs = GetFileAttributesW(path.c_str());
@@ -167,60 +166,36 @@ void ensureDir(const std::wstring &path)
     }
 }
 
-// Returns false if the file could not be copied even after the retry window.
-[[nodiscard]] bool copyFileRetry(const std::wstring &from, const std::wstring &to)
-{
-    constexpr int kLockRetries = 100;
-    constexpr DWORD kLockRetryDelayMs = 100; // 100 × 100 ms = 10 s for the app to let go
-    ensureDir(to.substr(0, to.find_last_of(L"\\/")));
-    for (int attempt = 0; attempt < kLockRetries; ++attempt) {
-        if (CopyFileW(from.c_str(), to.c_str(), FALSE))
-            return true;
-        if (!isTransientLock(GetLastError(), to))
-            return false;
-        Sleep(kLockRetryDelayMs);
-    }
-    return false;
-}
-
 [[nodiscard]] bool isDotEntry(std::wstring_view name) noexcept { return name == L"." || name == L".."; }
 
-// Recursively copy `src` → `dst`, skipping the staging marker / helper scratch.
-//
-// Returns false if ANY file could not be copied. The walk still continues past a
-// failure (a partly-updated tree is more likely to start than one abandoned at
-// the first locked DLL), but the caller must treat the whole apply as failed:
-// keeping the staging tree is the only way a later attempt can retry.
-[[nodiscard]] bool copyTree(const std::wstring &src, const std::wstring &dst)
+// Discover the entire payload before changing any installed file. A failed
+// enumeration must never publish an EXE claiming the update is complete.
+using Files = std::vector<std::wstring>;
+[[nodiscard]] std::expected<void, DWORD> collect(const std::wstring &src, const std::wstring &relative, Files &files)
 {
-    FileFind find(join(src, L"*"));
+    FileFind find(join(join(src, relative), L"*"));
     if (!find.valid())
-        return false;
-    bool ok = true;
-    do {
-        const WIN32_FIND_DATAW &fd = find.entry();
-        const std::wstring name = fd.cFileName;
-        if (isDotEntry(name))
-            continue;
-        if (name == L".aam-ready")
-            continue; // internal marker, not part of the bundle
-        // The staged tree is written by the app from a verified package and holds
-        // plain files and directories only. A junction or symlink there was put
-        // by someone else and would make this walk read from outside the tree.
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-            ok = false;
-            continue;
+        return std::unexpected(GetLastError());
+    for (;;) {
+        const auto &entry = find.entry();
+        const std::wstring name = entry.cFileName;
+        if (!isDotEntry(name) && name != L".aam-ready") {
+            if (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                return std::unexpected(ERROR_INVALID_DATA);
+            const auto path = join(relative, name);
+            if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (auto result = collect(src, path, files); !result)
+                    return result;
+            } else {
+                files.push_back(path);
+            }
         }
-        const std::wstring from = join(src, name);
-        const std::wstring to = join(dst, name);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            ensureDir(to);
-            ok = copyTree(from, to) && ok;
-        } else {
-            ok = copyFileRetry(from, to) && ok;
-        }
-    } while (find.next());
-    return ok;
+        const auto more = find.next();
+        if (!more)
+            return std::unexpected(more.error());
+        if (!*more)
+            return {};
+    }
 }
 
 // Keep the Add/Remove-Programs version in sync after a self-update — NSIS wrote
@@ -269,10 +244,146 @@ void removeTree(const std::wstring &dir)
                 } else {
                     DeleteFileW(p.c_str());
                 }
-            } while (find.next());
+            } while (find.next().value_or(false));
         }
     } // the enumeration is closed before its directory is removed
     RemoveDirectoryW(dir.c_str());
+}
+
+[[nodiscard]] std::expected<void, DWORD> ensureDirectory(const std::wstring &path)
+{
+    if (isDirectory(path))
+        return {};
+    const auto slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 0 && path.at(slash - 1) != L':') {
+        if (auto parent = ensureDirectory(path.substr(0, slash)); !parent)
+            return parent;
+    }
+    if (CreateDirectoryW(path.c_str(), nullptr))
+        return {};
+    const DWORD error = GetLastError();
+    if (error == ERROR_ALREADY_EXISTS && isDirectory(path))
+        return {};
+    return std::unexpected(error);
+}
+
+[[nodiscard]] std::expected<void, DWORD> retryLocked(const std::wstring &path, std::function_ref<BOOL()> operation)
+{
+    constexpr int kLockRetries = 100;
+    constexpr DWORD kLockRetryDelayMs = 100; // Allow ten seconds for loaded files to unlock.
+    for (int attempt = 0;; ++attempt) {
+        if (operation())
+            return {};
+        const DWORD error = GetLastError();
+        if (attempt == kLockRetries || !isTransientLock(error, path))
+            return std::unexpected(error);
+        Sleep(kLockRetryDelayMs);
+    }
+}
+
+[[nodiscard]] std::expected<void, DWORD> replaceFile(const std::wstring &from, const std::wstring &to)
+{
+    return retryLocked(to, [&] {
+        return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    });
+}
+
+enum class ApplyState { Applied, Unchanged, RecoveryRequired };
+
+// Originals stay in a private directory on the destination volume until the
+// last rename succeeds. A failed rollback retains them for manual recovery.
+class Replacement {
+public:
+    explicit Replacement(std::wstring scratch) : m_scratch(std::move(scratch)) {}
+    Replacement(const Replacement &) = delete;
+    Replacement &operator=(const Replacement &) = delete;
+    Replacement(Replacement &&) = delete;
+    Replacement &operator=(Replacement &&) = delete;
+    ~Replacement()
+    {
+        if (m_cleanup)
+            removeTree(m_scratch);
+    }
+
+    [[nodiscard]] std::expected<void, DWORD> install(const std::wstring &from, const std::wstring &to,
+                                                     const std::wstring &relative)
+    {
+        if (auto parent = ensureDirectory(to.substr(0, to.find_last_of(L"\\/"))); !parent)
+            return parent;
+        const auto incoming = join(m_scratch, L"incoming");
+        if (!CopyFileW(from.c_str(), incoming.c_str(), TRUE))
+            return std::unexpected(GetLastError());
+
+        const DWORD attrs = GetFileAttributesW(to.c_str());
+        std::optional<std::wstring> original;
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+                return std::unexpected(ERROR_INVALID_DATA);
+            original = join(join(m_scratch, L"original"), relative);
+            if (auto parent = ensureDirectory(original->substr(0, original->find_last_of(L"\\/"))); !parent)
+                return parent;
+            const auto saved = retryLocked(to, [&] { return CopyFileW(to.c_str(), original->c_str(), TRUE); });
+            if (!saved)
+                return saved;
+        } else {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND)
+                return std::unexpected(error);
+        }
+        m_journal.push_back({.target = to, .original = std::move(original)});
+        const auto result = replaceFile(incoming, to);
+        if (!result)
+            m_journal.pop_back();
+        return result;
+    }
+
+    [[nodiscard]] ApplyState rollback()
+    {
+        for (const auto &entry : m_journal | std::views::reverse) {
+            if (entry.original) {
+                if (!replaceFile(*entry.original, entry.target))
+                    m_cleanup = false;
+            } else if (!DeleteFileW(entry.target.c_str())) {
+                m_cleanup = false;
+            }
+        }
+        return m_cleanup ? ApplyState::Unchanged : ApplyState::RecoveryRequired;
+    }
+
+private:
+    struct Change {
+        std::wstring target;
+        std::optional<std::wstring> original;
+    };
+    std::wstring m_scratch;
+    std::vector<Change> m_journal;
+    bool m_cleanup = true;
+};
+
+[[nodiscard]] ApplyState applyFiles(const std::wstring &src, const std::wstring &dst,
+                                    const std::wstring &exe, bool relaunch)
+{
+    Files files;
+    if (!collect(src, {}, files) || files.empty())
+        return ApplyState::Unchanged;
+    std::ranges::sort(files);
+    const auto mainExe = std::ranges::find_if(files, [&exe](const auto &path) {
+        return CompareStringOrdinal(path.c_str(), -1, exe.c_str(), -1, TRUE) == CSTR_EQUAL;
+    });
+    if (mainExe != files.end())
+        std::rotate(mainExe, std::next(mainExe), files.end());
+    else if (relaunch)
+        return ApplyState::Unchanged;
+
+    const auto scratch = join(dst, L".aam-rollback-" + std::to_wstring(GetCurrentProcessId()));
+    if (!ensureDirectory(dst) || !CreateDirectoryW(scratch.c_str(), nullptr))
+        return ApplyState::Unchanged;
+    Replacement transaction(scratch);
+    for (const auto &path : files) {
+        if (!transaction.install(join(src, path), join(dst, path), path))
+            return transaction.rollback();
+    }
+    return ApplyState::Applied;
 }
 
 // "1234" → 1234; anything that is not a plain decimal number → 0 (no process to wait for).
@@ -291,16 +402,16 @@ void removeTree(const std::wstring &dir)
 // command line, parsed with CommandLineToArgvW.
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 {
-    enum ExitCode : int { Applied = 0, Failed = 1, BadArguments = 2 };
+    enum class ExitCode : int { Applied = 0, Failed = 1, BadArguments = 2 };
 
     int argc = 0;
     const ArgvPtr argv(CommandLineToArgvW(GetCommandLineW(), &argc));
     if (!argv || argc < 1)
-        return Failed;
+        return std::to_underlying(ExitCode::Failed);
     const Args args(argv.get(), static_cast<std::size_t>(argc));
 
     if (!hasFlag(args, L"--apply"))
-        return Failed;
+        return std::to_underlying(ExitCode::Failed);
 
     const DWORD pid = parsePid(argValue(args, L"--pid"));
     const std::wstring src = argValue(args, L"--src");
@@ -310,25 +421,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     const bool relaunch = hasFlag(args, L"--relaunch");
 
     if (src.empty() || dst.empty())
-        return BadArguments;
+        return std::to_underlying(ExitCode::BadArguments);
 
     waitForProcess(pid);
-    const bool copied = copyTree(src, dst);
-
-    // A partial copy must not look like a successful update. Keeping the staging
-    // tree preserves the only copy of the verified package, and leaving the
-    // Add/Remove-Programs version alone stops a half-applied install from
-    // claiming the new one. The staging marker survives too, so the relaunched
-    // app still sees a staged update and re-offers "Restart to update" — that is
-    // the retry path, which is why we relaunch even on failure.
-    if (copied) {
+    const auto state = applyFiles(src, dst, exe, relaunch);
+    // Only restart a coherent installation. On a clean rollback the old EXE
+    // can still see the newer staged version and offer to retry.
+    if (state == ApplyState::Applied) {
         removeTree(src);              // best-effort cleanup of the staged tree
         writeDisplayVersion(version); // keep Add/Remove Programs in sync
     }
 
-    if (relaunch && !exe.empty()) {
+    if (relaunch && !exe.empty() && state != ApplyState::RecoveryRequired) {
         const std::wstring target = join(dst, exe);
         ShellExecuteW(nullptr, L"open", target.c_str(), L"", dst.c_str(), SW_SHOWNORMAL);
     }
-    return copied ? Applied : Failed;
+    return std::to_underlying(state == ApplyState::Applied ? ExitCode::Applied : ExitCode::Failed);
 }

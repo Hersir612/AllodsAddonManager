@@ -1,0 +1,35 @@
+[Unit]
+Description=Allods Addon Manager Alloder service
+Wants=network-online.target
+Requires=nftables.service
+After=network-online.target nftables.service
+RequiresMountsFor=/etc/aam-auth
+
+[Service]
+Type=exec
+CacheDirectory=aam
+CacheDirectoryMode=0700
+ExecStart=/opt/aam/aam-server %d ${CACHE_DIRECTORY}
+User=aam
+Group=aam
+LoadCredential=alloder:/etc/aam-auth/alloder
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+MemoryMax=320M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

@@ -86,6 +86,19 @@ void CatalogService::CheckedRelease::applyTo(Offers &offers) const
     for (auto &offer : offers) {
         if (!sameCatalogSource(offer.sourceRef, source.ref))
             continue;
+        if (source.ref.type == SourceType::Alloder) {
+            if (offer.latestVersion != source.version
+                || (!source.revision.isEmpty() && offer.alloderRevision != source.revision)) {
+                offer.license.clear();
+                offer.licenseState = LicenseState::Pending;
+                offer.alloderRevision = source.revision;
+            }
+            if (source.alloder) {
+                offer.author = source.alloder->author;
+                offer.license = source.alloder->license;
+                offer.licenseState = source.alloder->licenseState;
+            }
+        }
         offer.latestVersion = source.version;
         offer.prerelease = source.prerelease;
         offer.versionOrigin = source.versionOrigin;
@@ -119,6 +132,15 @@ void CatalogService::CheckedRelease::applyTo(AddonRow &row) const
 
 void CatalogService::releaseChecked(const CatalogOffer &source, const QDateTime &publishedAt)
 {
+    if (source.ref.type == SourceType::Alloder && source.alloder) {
+        // A new card can correct attribution without replacing the archive.
+        const auto &id = source.ref.addonId;
+        if (m_detailId == id)
+            m_detailStop.request_stop();
+        const auto cached = m_detailCache.find(id);
+        if (cached != m_detailCache.end() && cached->version == source.version && cached->revision == source.revision)
+            cached->notice = *source.alloder;
+    }
     const CheckedRelease checked{.source = source, .publishedAt = publishedAt};
     if (m_searchChecks) {
         // A preview or the final result may already have copied the old release.
@@ -147,6 +169,8 @@ void CatalogService::releaseChecked(const CatalogOffer &source, const QDateTime 
 
 void CatalogService::loadCatalog(const QString &query)
 {
+    m_detailStop.request_stop();
+    m_detailCache.clear();
     m_catalogStop.request_stop(); // the previous search, if any, no longer matters
     m_catalogStop = std::stop_source();
     m_searchChecks.emplace();
@@ -216,19 +240,17 @@ void CatalogService::fetchCatalogDetails(int browseRow)
     // Cancel any in-flight detail fetch for a previously-selected row.
     m_detailStop.request_stop();
     m_detailStop = std::stop_source();
-    const auto &sources = r->sources.all();
-    const auto alloder = std::ranges::find_if(sources, [](const CatalogOffer &s) {
-        return s.ref.type == SourceType::Alloder;
-    });
-    if (alloder == sources.end())
+    const auto *alloder = r->alloderOffer();
+    if (!alloder)
         return;
-    // Served from the session cache — no network on re-selecting the same addon.
-    if (const auto it = m_detailCache.constFind(r->name()); it != m_detailCache.constEnd()) {
-        emit catalogDetailsReady(r->name(), it->screenshotPaths, it->versionsHtml);
+    if (const auto it = m_detailCache.constFind(alloder->ref.addonId);
+        it != m_detailCache.constEnd() && it->version == alloder->version && it->revision == alloder->revision) {
+        emit catalogDetailsReady(r->name(), it->screenshotPaths, it->versionsHtml, it->notice);
         return;
     }
     // Start this one on the fresh token (independent of the main operation's stop source).
-    QCoro::connect(doFetchCatalogDetails(alloder->ref, r->name(), m_detailStop.get_token()), this, [] {});
+    m_detailId = alloder->ref.addonId;
+    QCoro::connect(doFetchCatalogDetails(*alloder, r->name(), m_detailStop.get_token()), this, [] {});
 }
 
 QCoro::Task<void> CatalogService::doLoadCatalog(QString query, std::stop_token token)
@@ -342,16 +364,22 @@ QCoro::Task<bool> CatalogService::downloadedInto(QCoro::Task<Result<HttpResponse
     co_return QFileInfo::exists(cachedPath) || part->commitAs(cachedPath);
 }
 
-QCoro::Task<void> CatalogService::doFetchCatalogDetails(SourceRef ref, QString name,
+QCoro::Task<void> CatalogService::doFetchCatalogDetails(CatalogOffer offer, QString name,
                                                         std::stop_token token)
 {
     const QPointer<CatalogService> self(this);
     const BusyScope guard(m_busy);
+    const auto &ref = offer.ref;
     ISourceProvider *p = m_registry.forType(ref.type);
     if (!p)
         co_return;
     const auto details = co_await p->fetchDetails(ref, token);
     if (!self || token.stop_requested() || !details)
+        co_return;
+    if (!details->latestVersion.isEmpty() && !offer.version.isEmpty() && details->latestVersion != offer.version)
+        co_return;
+
+    if (!offer.revision.isEmpty() && details->alloder.revision != offer.revision)
         co_return;
 
     // The first few screenshots, from the cache where already there (reused on
@@ -360,9 +388,38 @@ QCoro::Task<void> CatalogService::doFetchCatalogDetails(SourceRef ref, QString n
     if (!self || token.stop_requested())
         co_return;
 
+    // Ambiguous rows are read-only but their attribution must remain visible.
+    const auto &rows = m_browse.rows();
+    const auto row = std::ranges::find(rows, name, &AddonRow::name);
+    const auto *current = row != rows.end() ? row->alloderOffer() : nullptr;
+    if (!current || current->ref.addonId != ref.addonId || current->version != offer.version
+        || current->revision != offer.revision)
+        co_return;
+    m_detailId.clear();
+    const auto &notice = details->alloder;
+    const bool corrected = !notice.title.isEmpty() && !offer.version.isEmpty()
+        && (!current->alloder || current->alloder->author != notice.author || current->alloder->license != notice.license
+            || current->alloder->licenseState != notice.licenseState
+            || offer.revision != notice.revision);
+    if (corrected) {
+        offer.alloder = notice;
+        offer.revision = notice.revision;
+    }
     const QString versionsHtml = versionHistoryHtml(*details);
-    m_detailCache.insert(name, Details{.screenshotPaths = paths, .versionsHtml = versionsHtml});
-    emit catalogDetailsReady(name, paths, versionsHtml);
+    m_detailCache.insert(ref.addonId,
+                         Details{
+                             .version = offer.version,
+                             .revision = offer.revision,
+                             .screenshotPaths = paths,
+                             .versionsHtml = versionsHtml,
+                             .notice = details->alloder,
+                         });
+    if (corrected) {
+        releaseChecked(offer, {});
+        if (!self || token.stop_requested())
+            co_return;
+    }
+    emit catalogDetailsReady(name, paths, versionsHtml, notice);
 }
 
 } // namespace aam

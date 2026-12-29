@@ -51,6 +51,8 @@ public:
     [[nodiscard]] QList<Profile> profiles() const;
     [[nodiscard]] qint64 profileId() const noexcept { return m_profile; }
     [[nodiscard]] Result<void> selectProfile(const QString &root, ProfileSelection selection = ProfileSelection::Session);
+    [[nodiscard]] Result<QMap<QString, QString>> selectProfileWithSettings(
+        const QString &root, ProfileSelection selection, const QStringList &snapshotKeys);
     [[nodiscard]] Result<void> renameProfile(qint64 id, const QString &name);
     [[nodiscard]] Result<void> deleteProfile(qint64 id);
     [[nodiscard]] QStringList unassigned() const;
@@ -83,7 +85,21 @@ public:
     // Several settings in one transaction: all of them are stored, or none.
     [[nodiscard]] Result<void> setSettings(const SettingsBatch &values);
 
+    struct ProfileEdit {
+        QString root;
+        std::optional<QString> name;
+        SettingsBatch values;
+    };
+    // Persist the selected client and its edits together with shared preferences.
+    // Read the new client's settings before committing, so a failed read also rolls back the switch.
+    [[nodiscard]] Result<QMap<QString, QString>> savePreferences(SettingsBatch shared, const ProfileEdit &edit,
+                                                               const QStringList &snapshotKeys);
+
 private:
+    [[nodiscard]] Result<QMap<QString, QString>> readSettingsFor(qint64 profile, const QStringList &keys) const;
+    [[nodiscard]] Result<qint64> resolveProfile(const QString &path, ProfileSelection selection) const;
+    [[nodiscard]] Result<qint64> preparePreferences(SettingsBatch &shared, const ProfileEdit &edit);
+    [[nodiscard]] Result<void> writeSettings(const SettingsBatch &values, qint64 profile) const;
     enum class JournalMode { No, Yes };
     [[nodiscard]] Result<void> initializeSchema();
     [[nodiscard]] Result<void> writeAddons(std::span<const InstalledAddon> addons, std::optional<QString> removeName,

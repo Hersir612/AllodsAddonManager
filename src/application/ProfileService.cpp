@@ -4,12 +4,19 @@
 
 #include <QDir>
 
+#include <utility>
+
 namespace aam::ProfileService {
 using namespace Qt::StringLiterals;
 
-Result<Context> current(const Database &db)
+namespace {
+[[nodiscard]] QStringList contextKeys()
 {
-    const auto settings = db.readSettings({u"addonsRoot"_s, u"backupRoot"_s, u"autoAddonEncoding"_s, u"cp1251"_s});
+    return {u"addonsRoot"_s, u"backupRoot"_s, u"autoAddonEncoding"_s, u"cp1251"_s};
+}
+
+[[nodiscard]] Result<Context> contextFor(const Database &db, const Result<QMap<QString, QString>> &settings)
+{
     if (!settings)
         return std::unexpected(settings.error());
     const bool automatic = settings->value(u"autoAddonEncoding"_s) == u"1";
@@ -21,12 +28,22 @@ Result<Context> current(const Database &db)
                    .automatic = automatic, .encoding = encoding,};
 }
 
+} // namespace
+
+Result<Context> current(const Database &db)
+{
+    return contextFor(db, db.readSettings(contextKeys()));
+}
+
+Result<Context> savePreferences(Database &db, SettingsBatch shared, const Database::ProfileEdit &edit)
+{
+    return contextFor(db, db.savePreferences(std::move(shared), edit, contextKeys()));
+}
+
 Result<Context> select(Database &db, const QString &path, Selection selection)
 {
     if (path.trimmed().isEmpty())
         return std::unexpected(Error::io(u"The Addons folder is not set"_s));
-    if (const auto selected = db.selectProfile(QDir(path).absolutePath(), selection); !selected)
-        return std::unexpected(selected.error());
-    return current(db);
+    return contextFor(db, db.selectProfileWithSettings(QDir(path).absolutePath(), selection, contextKeys()));
 }
 } // namespace aam::ProfileService

@@ -193,15 +193,38 @@ QList<Profile> Database::profiles() const
 
 Result<void> Database::selectProfile(const QString &root, ProfileSelection selection)
 {
+    return selectProfileWithSettings(root, selection, {}).transform([](auto &&) {});
+}
+
+Result<QMap<QString, QString>> Database::selectProfileWithSettings(
+    const QString &root, ProfileSelection selection, const QStringList &snapshotKeys)
+{
     const auto path = normalized(root);
     if (!m_open || path.isEmpty())
         return std::unexpected(Error::io(u"Invalid Addons path: %1"_s.arg(root)));
-    const bool remember = selection == ProfileSelection::Remember;
     auto db = QSqlDatabase::database(m_connName);
     QSqlQuery q(db);
     if (!q.exec(u"BEGIN IMMEDIATE"_s))
         return std::unexpected(failure(q));
     auto rollback = qScopeGuard([&db] { db.rollback(); });
+    const auto id = resolveProfile(path, selection);
+    if (!id)
+        return std::unexpected(id.error());
+    auto snapshot = readSettingsFor(*id, snapshotKeys);
+    if (!snapshot)
+        return std::unexpected(std::move(snapshot).error());
+    if (!q.exec(u"COMMIT"_s))
+        return std::unexpected(failure(q));
+    rollback.dismiss();
+    m_profile = *id;
+    return snapshot;
+}
+
+Result<qint64> Database::resolveProfile(const QString &path, ProfileSelection selection) const
+{
+    const bool remember = selection == ProfileSelection::Remember;
+    const auto db = QSqlDatabase::database(m_connName);
+    QSqlQuery q(db);
     if (remember) {
         // If an earlier session-only profile already owns `path`, carry over any
         // encoding chosen on our still-unconfigured profile so it is not lost.
@@ -237,11 +260,48 @@ Result<void> Database::selectProfile(const QString &root, ProfileSelection selec
         if (!q.exec())
             return std::unexpected(failure(q));
     }
-    if (!q.exec(u"COMMIT"_s))
-        return std::unexpected(failure(q));
-    rollback.dismiss();
-    m_profile = *id;
-    return {};
+    return id;
+}
+
+Result<qint64> Database::preparePreferences(SettingsBatch &shared, const ProfileEdit &edit)
+{
+    enum class Client { Current, New, Switch };
+    auto target = m_profile;
+    auto action = Client::Current;
+    if (!edit.root.isEmpty()) {
+        const auto path = normalized(edit.root);
+        if (path.isEmpty())
+            return std::unexpected(Error::io(u"Invalid Addons path: %1"_s.arg(edit.root)));
+        QSqlQuery existing(QSqlDatabase::database(m_connName));
+        existing.prepare(u"SELECT id FROM profiles WHERE path_key=?"_s);
+        existing.addBindValue(pathKey(path));
+        if (!existing.exec())
+            return std::unexpected(failure(existing));
+        if (!existing.next()) {
+            if (existing.lastError().isValid())
+                return std::unexpected(failure(existing));
+            action = Client::New;
+        } else if (existing.value(0).toLongLong() != m_profile) {
+            action = Client::Switch;
+        }
+        existing.finish();
+        if (action != Client::Current) {
+            const auto selected = resolveProfile(path, ProfileSelection::Remember);
+            if (!selected)
+                return std::unexpected(selected.error());
+            target = *selected;
+        }
+    }
+    // A switch keeps the destination's preferences even if the form still
+    // displays the previous client's name, backup location and encoding.
+    if (action != Client::Switch) {
+        shared.append(edit.values);
+        if (edit.name) {
+            if (auto result = renameProfile(target, *edit.name); !result)
+                return std::unexpected(result.error());
+        }
+    }
+    return target;
 }
 
 Result<void> Database::renameProfile(qint64 id, const QString &name)

@@ -58,6 +58,18 @@ struct AssetInfo {
     qint64 size = 0;
 };
 
+enum class LicenseState { Known, Pending };
+
+struct AlloderNotice {
+    QString title;
+    QString author;
+    QString license;
+    QString addonId{};
+    QString revision{};
+    QString version{};
+    LicenseState licenseState = LicenseState::Known;
+};
+
 // The latest (or a specific) release of an addon at its source.
 struct ReleaseInfo {
     QString version;
@@ -68,6 +80,7 @@ struct ReleaseInfo {
     bool prerelease = false;
 
     std::optional<DeploymentPlan> deployment;
+    std::optional<AlloderNotice> alloder = std::nullopt;
 
     // A user-specified wildcard takes precedence over the encoding preference.
     [[nodiscard]] std::optional<AssetInfo> pickArchive(const QString &pattern = {},
@@ -91,6 +104,9 @@ struct AddonInfo {
     QString previewBody; // short plain summary (alloder preview_body); falls back to description
     QStringList tags;
     QString latestVersion;
+    QString license{};
+    QString alloderRevision{};
+    LicenseState licenseState = LicenseState::Known;
     QString fileName;       // release file name (e.g. alloder's "Universe_Meter_9_<hash>.pak")
     QString gameVersion;    // Allods patch the addon targets (e.g. "v13.0")
     QDateTime updatedAt;
@@ -114,6 +130,8 @@ struct CatalogDetails {
         QDateTime publishedAt;
         QUrl fileUrl;
     };
+    AlloderNotice alloder{};
+    QString latestVersion{};
     QList<QUrl> screenshots;  // full-size image URLs
     QList<Version> versions;  // newest first
 };
@@ -127,7 +145,7 @@ struct InstalledAddon {
     QString author;
     SourceRef sourceRef;     // from DB; Unknown if unmanaged
     QString trackedVersion;  // version we recorded at install time (DB)
-    QString revision;        // main addon commit SHA (branch installs; empty for releases)
+    QString revision;        // commit SHA or Alloder file identity
     Revisions revisions;     // dependency project -> commit SHA (branch installs only)
     bool managed = false;    // present in provenance DB
 

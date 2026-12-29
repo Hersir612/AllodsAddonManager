@@ -33,6 +33,56 @@ constexpr qint64 kChunk = 64LL * 1024;
 
 QString clean(const QString &p) { return QDir::cleanPath(p); }
 
+// The ZIP or its parent directories may not exist yet. Resolve the longest
+// existing prefix before comparing, including aliases of the Addons directory.
+[[nodiscard]] QString resolvedPath(QString path)
+{
+    QStringList tail;
+    for (;;) {
+        const QFileInfo info(path);
+        const auto canonical = info.canonicalFilePath();
+        if (!canonical.isEmpty()) {
+            path = canonical;
+            break;
+        }
+        const auto parent = info.path();
+        if (parent == path)
+            break;
+        tail.prepend(info.fileName());
+        path = parent;
+    }
+    return clean(QDir(path).absoluteFilePath(tail.join(u'/')));
+}
+
+class ArchiveLocation {
+public:
+    explicit ArchiveLocation(const QString &path)
+        : m_absolute(clean(QFileInfo(path).absoluteFilePath())), m_resolved(resolvedPath(path))
+    {}
+
+    [[nodiscard]] Result<void> check(const QString &root, const QString &folder) const
+    {
+        const auto absolute = clean(QDir(root).absoluteFilePath(folder));
+        if (!inside(m_absolute, absolute) && !inside(m_resolved, resolvedPath(absolute)))
+            return {};
+        Error error;
+        error.kind = Error::Kind::BackupLocation;
+        error.message = QStringLiteral("Move the ZIP outside the selected Addons and Configs folders: %1")
+                            .arg(absolute);
+        return std::unexpected(std::move(error));
+    }
+
+private:
+    [[nodiscard]] static bool inside(const QString &path, const QString &folder)
+    {
+        return path.compare(folder, FsUtil::kPathCaseSensitivity) == 0
+            || path.startsWith(folder + u'/', FsUtil::kPathCaseSensitivity);
+    }
+
+    QString m_absolute;
+    QString m_resolved;
+};
+
 // Write one in-memory blob as a regular file entry.
 bool writeBlob(struct archive *a, const QString &entryName, const QByteArray &data)
 {
@@ -185,12 +235,16 @@ struct BackupPlan {
 // or whose name is not a plain folder name, which has no addon behind it — are
 // left out, like a missing addon.
 Result<std::vector<BackupPlan>> planBackup(const QString &addonsRoot, const QString &configsRoot,
-                                           const std::vector<BackupService::Item> &items)
+                                           const std::vector<BackupService::Item> &items, const ArchiveLocation &zip)
 {
     std::vector<BackupPlan> plans;
     for (const auto &it : items) {
         if (!FolderName::parse(it.name))
             continue;
+        if (auto safe = zip.check(addonsRoot, it.name); !safe)
+            return std::unexpected(safe.error());
+        if (auto safe = zip.check(configsRoot, it.name); !safe)
+            return std::unexpected(safe.error());
         BackupPlan p{.item = it,
                      .addonFiles = relFiles(addonsRoot + QLatin1Char('/') + it.name),
                      .configFiles = relFiles(configsRoot + QLatin1Char('/') + it.name),};
@@ -302,10 +356,10 @@ Result<void> writeBackup(struct archive *a, const std::vector<BackupPlan> &plans
 
 Result<BackupService::Summary> BackupService::backup(
     const QString &addonsRoot, const std::vector<Item> &items, const QString &destZip,
-    const QString &toolVersion, const Progress &progress)
+    const QString &toolVersion, const Progress &progress, Publish publish)
 {
     const QString configsRoot = configsRootFor(addonsRoot);
-    const auto planned = planBackup(addonsRoot, configsRoot, items);
+    const auto planned = planBackup(addonsRoot, configsRoot, items, ArchiveLocation(destZip));
     if (!planned)
         return std::unexpected(planned.error());
     const std::vector<BackupPlan> &plans = *planned;
@@ -318,8 +372,17 @@ Result<BackupService::Summary> BackupService::backup(
 
     // The writer borrows the device. It closes the ZIP before QSaveFile
     // publishes it, so a failed final write or cancellation keeps the old ZIP.
-    QSaveFile output(destZip);
-    if (!QDir().mkpath(QFileInfo(destZip).absolutePath()) || !output.open(QIODevice::WriteOnly))
+    const auto directory = QFileInfo(destZip).absoluteDir();
+    if (!QDir().mkpath(directory.path()))
+        return std::unexpected(Error::io(QStringLiteral("cannot create backup: %1").arg(destZip)));
+    std::optional<FsUtil::ScratchFile> scratch;
+    if (publish == Publish::CreateNew) {
+        scratch.emplace(directory.filePath(QStringLiteral(".aam-backup-XXXXXX")));
+        if (!scratch->isValid())
+            return std::unexpected(Error::io(QStringLiteral("cannot stage backup: %1").arg(destZip)));
+    }
+    QSaveFile output(scratch ? scratch->path() : destZip);
+    if (!output.open(QIODevice::WriteOnly))
         return std::unexpected(Error::io(QStringLiteral("cannot create backup: %1").arg(destZip)));
     auto writer = ArchiveIo::openWriteZip(output);
     if (!writer)
@@ -331,6 +394,8 @@ Result<BackupService::Summary> BackupService::backup(
     writer->reset();
     if (!output.flush() || !output.commit())
         return std::unexpected(Error::io(output.errorString()));
+    if (scratch && !scratch->commitAs(destZip))
+        return std::unexpected(Error::io(QStringLiteral("cannot publish new backup: %1").arg(destZip)));
 
     Summary r;
     r.path = clean(destZip);
@@ -345,7 +410,7 @@ namespace {
 
 // What the archive's entries say it holds, before the manifest is consulted.
 struct ScannedEntries {
-    QByteArray manifestBytes;
+    std::optional<QByteArray> manifestBytes;
     QSet<QString> withFiles;
     QSet<QString> withConfig;
     int fileCount = 0;
@@ -366,6 +431,8 @@ struct ScannedEntries {
             break;
         const QString name = ArchiveIo::entryName(entry);
         if (name == BackupService::kManifestName) {
+            if (scan.manifestBytes)
+                return std::unexpected(Error::parse(QStringLiteral("duplicate backup manifest")));
             auto bytes = ArchiveIo::readEntry(a, ArchiveIo::kMaxManifestBytes);
             if (!bytes)
                 return std::unexpected(bytes.error());
@@ -398,13 +465,18 @@ struct ScannedEntries {
 Result<void> readManifest(const QByteArray &bytes, BackupService::Contents &contents,
                           QMap<QString, BackupService::Entry> &byName)
 {
-    const QJsonObject root = QJsonDocument::fromJson(bytes).object();
+    const auto document = QJsonDocument::fromJson(bytes);
+    if (!document.isObject())
+        return std::unexpected(Error::parse(QStringLiteral("invalid backup manifest")));
+    const QJsonObject root = document.object();
     contents.schema = root.value(QStringLiteral("schema")).toInt();
     // A later layout may route entries differently; restoring it by today's
     // rules could put files in the wrong place.
     if (contents.schema > BackupService::kSchema)
         return std::unexpected(
             Error::parse(QStringLiteral("this backup was made by a newer version of the manager")));
+    if (contents.schema != BackupService::kSchema || !root.value(QStringLiteral("addons")).isArray())
+        return std::unexpected(Error::parse(QStringLiteral("invalid backup manifest layout")));
     contents.toolVersion = root.value(QStringLiteral("toolVersion")).toString();
     contents.createdAt = QDateTime::fromString(root.value(QStringLiteral("createdAt")).toString(), Qt::ISODate);
     for (const auto &v : root.value(QStringLiteral("addons")).toArray()) {
@@ -442,8 +514,8 @@ Result<BackupService::Contents> BackupService::inspect(const QString &zipPath, c
     Contents contents;
     contents.fileCount = scan->fileCount;
     QMap<QString, Entry> byName; // ordered for stable output
-    if (!scan->manifestBytes.isEmpty()) {
-        if (auto e = readManifest(scan->manifestBytes, contents, byName); !e)
+    if (scan->manifestBytes) {
+        if (auto e = readManifest(*scan->manifestBytes, contents, byName); !e)
             return std::unexpected(e.error());
     }
     // Cross-check / fill from actual entries (also covers a manifest-less zip).
@@ -504,6 +576,29 @@ struct RestorePlan {
             plan.settings.insert(it.key());
     }
     return plan;
+}
+
+[[nodiscard]] Result<RestorePlan> planRestore(const BackupService::Contents &contents, const QStringList &names,
+                                               const std::optional<BackupService::Selection> &selection,
+                                               const ArchiveLocation &zip, const QString &addonsRoot, const QString &configsRoot)
+{
+    const auto available = availableParts(contents, names);
+    for (const auto &name : names)
+        if (!available.files.contains(name) && !available.settings.contains(name))
+            return std::unexpected(Error::notFound(QStringLiteral("addon missing from backup: %1").arg(name)));
+    auto wanted = selection ? requestedParts(*selection) : available;
+    if (!available.files.contains(wanted.files) || !available.settings.contains(wanted.settings))
+        return std::unexpected(Error::notFound(QStringLiteral("requested components missing from backup")));
+    if (wanted.files.isEmpty() && wanted.settings.isEmpty())
+        return std::unexpected(Error::notFound(QStringLiteral("no requested components in backup")));
+
+    for (const auto &name : wanted.files)
+        if (auto safe = zip.check(addonsRoot, name); !safe)
+            return std::unexpected(safe.error());
+    for (const auto &name : wanted.settings)
+        if (auto safe = zip.check(configsRoot, name); !safe)
+            return std::unexpected(safe.error());
+    return wanted;
 }
 
 [[nodiscard]] Result<RestorePlan> stageEntries(struct archive *a, const RestorePlan &wanted,
@@ -573,14 +668,11 @@ Result<BackupService::PreparedRestore> BackupService::prepareRestore(
     if (!contents)
         return std::unexpected(contents.error());
     FileProgress counter(progress, contents->fileCount);
-    const auto available = availableParts(*contents, names);
-    const auto wanted = selection ? requestedParts(*selection) : available;
-    if (!available.files.contains(wanted.files) || !available.settings.contains(wanted.settings))
-        return std::unexpected(Error::notFound(QStringLiteral("requested components missing from backup")));
-    if (wanted.files.isEmpty() && wanted.settings.isEmpty())
-        return std::unexpected(Error::notFound(QStringLiteral("no requested components in backup")));
-
-    const QString configsRoot = BackupService::configsRootFor(addonsRoot);
+    const auto configsRoot = configsRootFor(addonsRoot);
+    const auto plan = planRestore(*contents, names, selection, ArchiveLocation(zipPath), addonsRoot, configsRoot);
+    if (!plan)
+        return std::unexpected(plan.error());
+    const auto &wanted = *plan;
     auto addons = prepare(addonsRoot, wanted.files);
     if (!addons)
         return std::unexpected(addons.error());

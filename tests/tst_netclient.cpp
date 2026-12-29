@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/QNetworkClient.h"
+#include "core/HttpStatus.h"
 
 #include "TestHttpServer.h"
 
@@ -38,6 +39,7 @@ class TstNetClient : public QObject {
     Q_OBJECT
 private slots:
     void truncatedDownload();
+    void strictRequestsRefuseRedirects();
     void credentialsAreSentToTheOrigin();
     void crossOriginRedirectDropsCredentials();
     void sameOriginRedirectKeepsCredentials();
@@ -47,6 +49,28 @@ private slots:
     void downloadFollowsCrossOriginRedirectWithoutCredentials();
     void sendRefusesCrossOriginRedirectWithCredentials();
 };
+
+void TstNetClient::strictRequestsRefuseRedirects()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    TestHttpServer other([](const Request &) { return Reply{.status = httpStatus::kOk, .body = "unexpected", .headers = {}}; });
+    QVERIFY(other.listen());
+    TestHttpServer origin([&other](const Request &) { return redirectTo(other.url(QStringLiteral("/other"))); });
+    QVERIFY(origin.listen());
+    QNetworkClient client;
+    HttpRequest req;
+    req.url = QUrl(origin.url(QStringLiteral("/original")));
+    req.rejectRedirects = true;
+    const auto metadata = QCoro::waitFor(client.get(req));
+    QVERIFY(!metadata);
+    QCOMPARE(metadata.error().kind, Error::Kind::Network);
+    const auto file = QCoro::waitFor(client.download(req, tmp.filePath(QStringLiteral("test.pak"))));
+    QVERIFY(!file);
+    QCOMPARE(file.error().kind, Error::Kind::Network);
+    QCOMPARE(origin.requests().size(), 2);
+    QVERIFY(other.requests().empty());
+}
 
 void TstNetClient::truncatedDownload()
 {

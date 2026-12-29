@@ -115,9 +115,22 @@ uninstall.
 ## Applying (Windows)
 
 `launchUpdaterAndQuit` copies `aam-updater.exe` to a scratch dir, launches it with
-this process's PID + the staged/install paths, and quits. The helper (pure Win32,
-no Qt) waits for the PID to exit, copies the staged tree over the install dir
-(retrying on the file lock), relaunches the app, and cleans up the staging dir.
+this process's PID and the staged and installation paths, and quits. The Win32 helper waits
+for the process to exit and saves each original under `.aam-rollback-<PID>\original` in the
+installation directory. It retries temporary file locks for up to ten seconds per operation
+and replaces the main executable last. Only a successful update clears the staging directory
+and updates the installed version in the registry.
+
+If a replacement fails, the helper restores the originals in reverse order and removes newly
+installed files. After a successful rollback the old application can start again and offer
+the staged update. Close any process holding the files before retrying. If rollback itself
+fails, the helper keeps the recovery directory and skips relaunch. Reinstall the complete
+Windows package before starting AAM. This rollback handles reported file errors during apply.
+It cannot guarantee recovery after power loss or termination of the helper.
+
+**Upgrading from v0.10.0.** The installed application launches its own helper. The first
+upgrade still uses the previous replacement logic. If an interrupted update leaves mixed
+versions of the executable and DLLs, close AAM and run the full installer for the new version.
 
 Self-apply is **Windows-only**; on Linux the updater still checks/downloads/verifies
 but surfaces the staged path instead of swapping files (the distro package owns

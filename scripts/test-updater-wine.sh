@@ -32,7 +32,30 @@ t0=$(date +%s); wine "$exe" --apply --pid 0 --src "$(win "$D/src")" --dst "$(win
 check "exit 1 (got $rc)" '[ $rc -eq 1 ]'
 check "no 10 s lock wait (took $((t1-t0)) s)" '[ $((t1-t0)) -lt 6 ]'
 check "staging kept for a retry" '[ -e "$D/src/a.txt" ] && [ -e "$D/src/.aam-ready" ]'
-check "the other file was still copied" '[ "$(cat "$D/dst/sub/b.txt" 2>/dev/null)" = new-b ]'
+check "no new file left behind" '[ ! -e "$D/dst/sub/b.txt" ]'
+
+echo "3a. a failed DLL replacement rolls back other files and keeps the old EXE"
+fresh
+printf old > "$D/dst/app.exe"; printf new > "$D/src/app.exe"
+mkdir "$D/dst/z.dll"; printf new > "$D/src/z.dll"
+apply_test_update() {
+    wine "$exe" --apply --src "$(win "$D/src")" --dst "$(win "$D/dst")" --exe app.exe
+}
+apply_test_update; rc=$?
+check "apply failed" '[ $rc -eq 1 ]'
+check "old EXE and marker retained" '[ "$(cat "$D/dst/app.exe")" = old ] && [ -f "$D/src/.aam-ready" ]'
+check "replaced file restored" '[ "$(cat "$D/dst/a.txt")" = old-a ]'
+check "new file removed" '[ ! -e "$D/dst/sub/b.txt" ]'
+rmdir "$D/dst/z.dll"
+apply_test_update; rc=$?
+check "retry completed" '[ $rc -eq 0 ] && [ ! -e "$D/src" ] && [ "$(cat "$D/dst/app.exe")" = new ]'
+
+echo "3b. a failed final EXE replacement also rolls back DLLs"
+fresh
+mkdir "$D/dst/app.exe"; printf new > "$D/src/app.exe"
+printf old > "$D/dst/z.dll"; printf new > "$D/src/z.dll"
+apply_test_update; rc=$?
+check "DLL restored after EXE failure" '[ $rc -eq 1 ] && [ "$(cat "$D/dst/z.dll")" = old ] && [ -f "$D/src/.aam-ready" ]'
 
 echo "4. missing arguments"
 wine "$exe" --apply --pid 0; rc=$?

@@ -67,7 +67,8 @@ struct AddonRow {
     bool missing = false;
 
     [[nodiscard]] const QString &name() const noexcept { return catalog ? catalog->name : installed.name; }
-    [[nodiscard]] const QString &author() const noexcept { return catalog ? catalog->author : installed.author; }
+    [[nodiscard]] const CatalogOffer *alloderOffer() const noexcept;
+    [[nodiscard]] const QString &author() const noexcept;
     [[nodiscard]] const SourceRef &source() const noexcept { return sources.activeRef(); }
     [[nodiscard]] bool updateAvailable() const { return update.available(installed, sources.active()); }
     [[nodiscard]] QString availableLabel() const;

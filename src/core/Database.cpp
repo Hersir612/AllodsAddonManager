@@ -358,6 +358,11 @@ Result<bool> Database::hasProfileData() const
 
 Result<QMap<QString, QString>> Database::readSettings(const QStringList &keys) const
 {
+    return readSettingsFor(m_profile, keys);
+}
+
+Result<QMap<QString, QString>> Database::readSettingsFor(qint64 profile, const QStringList &keys) const
+{
     if (!m_open)
         return std::unexpected(notOpen());
     QMap<QString, QString> values;
@@ -368,10 +373,10 @@ Result<QMap<QString, QString>> Database::readSettings(const QStringList &keys) c
     QStringList global;
     for (const auto &key : keys) {
         const auto column = profileColumn(key);
-        if (column.isEmpty() || (m_profile == 1 && column != u"root")) {
+        if (column.isEmpty() || (profile == 1 && column != u"root")) {
             global << key;
         } else {
-            selects << u"SELECT '%1',%2 FROM profiles WHERE id=%3 AND %2 IS NOT NULL"_s.arg(key, column).arg(m_profile);
+            selects << u"SELECT '%1',%2 FROM profiles WHERE id=%3 AND %2 IS NOT NULL"_s.arg(key, column).arg(profile);
         }
     }
     if (!global.isEmpty()) {
@@ -407,47 +412,66 @@ Result<void> Database::setSetting(const QString &key, const QString &value)
 
 Result<void> Database::setSettings(const SettingsBatch &values)
 {
+    return savePreferences(values, {}, {}).transform([](auto &&) {});
+}
+
+Result<QMap<QString, QString>> Database::savePreferences(SettingsBatch shared, const ProfileEdit &edit,
+                                                       const QStringList &snapshotKeys)
+{
     if (!m_open)
         return std::unexpected(notOpen());
     QSqlDatabase d = QSqlDatabase::database(m_connName);
     if (!d.transaction())
         return std::unexpected(Error::io(QStringLiteral("database: cannot start a transaction")));
     QSqlQuery q(d);
+    const auto target = preparePreferences(shared, edit);
+    if (!target)
+        return rollbackChecked(d, q, m_connName, m_open, target.error());
+    if (auto saved = writeSettings(shared, *target); !saved)
+        return rollbackChecked(d, q, m_connName, m_open, std::move(saved).error());
+    auto snapshot = readSettingsFor(*target, snapshotKeys);
+    if (!snapshot)
+        return rollbackChecked(d, q, m_connName, m_open, std::move(snapshot).error());
+    if (!d.commit()) {
+        return rollbackChecked(d, q, m_connName, m_open,
+                               Error::io(QStringLiteral("database: cannot commit settings: %1")
+                                             .arg(d.lastError().text())));
+    }
+    m_profile = *target;
+    return snapshot;
+}
+
+Result<void> Database::writeSettings(const SettingsBatch &values, qint64 profile) const
+{
+    QSqlQuery q(QSqlDatabase::database(m_connName));
     if (!q.prepare(QStringLiteral(
             "INSERT INTO settings (key, value) VALUES (?,?)"
             " ON CONFLICT(key) DO UPDATE SET value=excluded.value"))) {
-        return rollbackChecked(d, q, m_connName, m_open,
-                               sqlError(QLatin1StringView("preparing a setting write"), q));
+        return std::unexpected(sqlError(QLatin1StringView("preparing a setting write"), q));
     }
     for (const auto &[key, value] : values) {
         const auto column = profileColumn(key);
         if (column == u"root")
-            return rollbackChecked(d, q, m_connName, m_open, Error::io(u"Select a profile first"_s));
+            return std::unexpected(Error::io(u"Select a profile first"_s));
         if (!column.isEmpty()) {
-            QSqlQuery update(d);
+            QSqlQuery update(QSqlDatabase::database(m_connName));
             update.prepare(u"UPDATE profiles SET %1=? WHERE id=?"_s.arg(column));
             update.addBindValue(value);
-            update.addBindValue(m_profile);
+            update.addBindValue(profile);
             if (!update.exec() || update.numRowsAffected() != 1) {
                 const auto error = sqlError("writing profile"_L1, update);
-                update = QSqlQuery();
-                return rollbackChecked(d, q, m_connName, m_open, error);
+                return std::unexpected(error);
             }
             // Maintain the original settings keys for the first profile.
-            if (m_profile != 1)
+            if (profile != 1)
                 continue;
         }
         q.addBindValue(key);
         q.addBindValue(value);
         if (!q.exec()) {
             const Error e = sqlError(QLatin1StringView("storing a setting"), q);
-            return rollbackChecked(d, q, m_connName, m_open, e);
+            return std::unexpected(e);
         }
-    }
-    if (!d.commit()) {
-        return rollbackChecked(d, q, m_connName, m_open,
-                               Error::io(QStringLiteral("database: cannot commit settings: %1")
-                                             .arg(d.lastError().text())));
     }
     return {};
 }

@@ -4,6 +4,7 @@
 #include "core/Database.h"
 #include "providers/GitHubProvider.h"
 #include "ui/ActivityDialog.h"
+#include "ui/AlloderDialog.h"
 #include "ui/AddonController.h"
 #include "ui/AddonEncoding.h"
 #include "ui/SettingsKeys.h"
@@ -51,6 +52,7 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QStandardPaths>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextDocument>
@@ -118,11 +120,39 @@ public:
 class TstUi : public QObject {
     Q_OBJECT
 private slots:
+    void alloderReview()
+    {
+        const AlloderTerms terms{.text = u"Current terms"_s, .edition = u"Edition 1"_s, .digest = u"hash"_s};
+        const QList<AlloderNotice> notices{
+            {.title = u"Meter"_s, .author = u"Alice"_s, .license = u"MIT"_s},
+            {.title = u"Other"_s, .author = u"Bob"_s, .license = {}},
+        };
+        AlloderDialog first(terms, notices, false);
+        auto *check = first.findChild<QCheckBox *>();
+        QVERIFY(check);
+        auto *buttons = first.findChild<QDialogButtonBox *>();
+        QVERIFY(buttons);
+        auto *proceed = buttons->buttons().first();
+        if (buttons->buttonRole(proceed) != QDialogButtonBox::AcceptRole)
+            proceed = buttons->buttons().last();
+        QVERIFY(!proceed->isEnabled());
+        check->setChecked(true);
+        QVERIFY(proceed->isEnabled());
+        auto *licenses = first.findChild<DescriptionBrowser *>(u"alloderLicenses"_s);
+        QVERIFY(licenses);
+        QVERIFY(licenses->toPlainText().contains(u"Alice"_s));
+        QVERIFY(licenses->toPlainText().contains(u"MIT"_s));
+        QVERIFY(licenses->toPlainText().contains(u"Bob"_s));
+        AlloderDialog repeat(terms, notices, true);
+        QVERIFY(!repeat.findChild<QCheckBox *>());
+    }
+
     void descriptionLoadsNoResources_data();
     void descriptionLoadsNoResources();
     void onlyWebLinksAreOpened_data();
     void onlyWebLinksAreOpened();
     void narrowActionColumn();
+    void checkInstalledRow();
     void unknownCatalogVersion();
     void branchDialog();
     void branchDialogKeepsUserChoiceOnLateReply();
@@ -240,6 +270,123 @@ void TstUi::narrowActionColumn()
         delegate.paint(&painter, option, model.index(0, col(TableColumn::Action)));
     }
     QVERIFY(painter.end());
+}
+
+void TstUi::checkInstalledRow()
+{
+    const QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto oldName = QCoreApplication::applicationName();
+    const auto testMode = QStandardPaths::isTestModeEnabled();
+    const auto restore = qScopeGuard([&] {
+        QCoreApplication::setApplicationName(oldName);
+        QStandardPaths::setTestModeEnabled(testMode);
+    });
+    QStandardPaths::setTestModeEnabled(true);
+    QCoreApplication::setApplicationName(QFileInfo(tmp.path()).fileName());
+    const auto addonsRoot = [&tmp] { return tmp.filePath(u"Addons"_s); };
+    const auto root = addonsRoot();
+    Database db;
+    QVERIFY(db.open(AppPaths::databaseFile()));
+    QVERIFY(db.selectProfile(root, ProfileSelection::Remember));
+    FakeHttpClient http;
+    TokenStore tokens(TokenStore::Backing::Memory);
+    ProviderRegistry registry(http, tokens);
+    for (const auto &name : {u"First"_s, u"Second"_s}) {
+        InstalledAddon item;
+        item.name = name;
+        item.folderName = name;
+        item.path = root + u'/' + name;
+        const auto ref = registry.github().parseRef(u"Author/" + name);
+        QVERIFY(ref);
+        item.sourceRef = *ref;
+        QVERIFY(FsUtil::writeFileAtomic(item.path + u"/" + test::kManifestFile, test::manifest(name)));
+        QVERIFY(db.upsert(item));
+    }
+    http.on(u"/releases?"_s, 200,
+            R"([{"tag_name":"v2","assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])");
+    MainWindow window;
+    auto *controller = window.controller();
+    auto *model = controller->installedModel();
+    auto *timer = window.findChild<QTimer *>(u"startupCheck"_s);
+    QVERIFY(timer);
+    timer->start(60'000);
+    QSignalSpy fullChecks(controller, &AddonController::updateCheckStarted);
+    // Keep the real table, scanner and coordinator, with an isolated provider registry.
+    InstallCoordinator installer(http, db, registry, model, controller->operationManager(),
+                                 addonsRoot, [] { return TextEncoding::Utf8; });
+    QVERIFY(disconnect(controller, &AddonController::manualCheckReady, nullptr, nullptr));
+    QStringList observed;
+    connect(controller, &AddonController::manualCheckReady, &installer, [&](std::optional<QString> name) {
+        observed.append(name.value_or(u"*"_s));
+        if (!name && !controller->busy()) {
+            // Complete a busy interval before the event loop deletes the startup timer.
+            const BusyScope operation(controller->operationManager());
+        }
+        installer.checkForUpdates(controller->operationManager()->token(), InstallCoordinator::Check::Manual,
+                                  std::move(name));
+    });
+    QTRY_VERIFY(!controller->busy());
+    QCOMPARE(model->rowCount(), 2);
+    auto *tabs = window.findChild<QTabWidget *>();
+    QVERIFY(tabs);
+    auto *page = qobject_cast<AddonPage *>(tabs->widget(0));
+    QVERIFY(page);
+    page->view()->sortByColumn(col(TableColumn::Name), Qt::DescendingOrder);
+    auto *proxy = page->proxy();
+    const auto click = [&] {
+        const auto action = proxy->index(0, col(TableColumn::Action));
+        QCOMPARE(action.data(AddonTableModel::NameRole).toString(), u"Second"_s);
+        QKeyEvent space(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier);
+        QVERIFY(page->view()->itemDelegate()->editorEvent(&space, proxy, {}, action));
+    };
+
+    // Exercise the click while the old rows are still shown during a scan.
+    connect(controller, &AddonController::busyChanged, controller, [&](bool) {
+        click();
+        controller->cancel();
+    }, Qt::SingleShotConnection);
+    controller->rescan();
+    QTRY_VERIFY(!controller->busy());
+    QVERIFY(http.requested.isEmpty());
+    connect(controller, &AddonController::busyChanged, controller, click, Qt::SingleShotConnection);
+    controller->rescan();
+    QTRY_VERIFY(!controller->busy());
+    QCOMPARE(http.requested.size(), 1);
+    QVERIFY(http.requested.first().contains(u"/repos/Author/Second/releases?"));
+    QVERIFY(model->findByName(u"Second"_s));
+    QVERIFY(model->findByName(u"First"_s));
+    QCOMPARE(model->findByName(u"Second"_s)->operation.phase, RowPhase::UpdateAvailable);
+    QCOMPARE(model->findByName(u"First"_s)->operation.phase, RowPhase::Idle);
+    QCOMPARE(fullChecks.size(), 0);
+
+    controller->checkForUpdates();
+    QVERIFY(!timer->isActive());
+    QTRY_VERIFY(!controller->busy());
+    QCOMPARE(fullChecks.size(), 1);
+    QCOMPARE(model->findByName(u"First"_s)->operation.phase, RowPhase::UpdateAvailable);
+    QCOMPARE(http.requested.filter(u"/repos/Author/First/releases?"_s).size(), 1);
+
+    observed.clear();
+    // Queue clicks at scan start, before a fast worker can finish synchronously.
+    connect(controller, &AddonController::busyChanged, controller, [controller](bool) {
+        controller->checkForUpdates(u"First"_s);
+        controller->checkForUpdates(u"Second"_s);
+        controller->checkForUpdates(u"First"_s);
+    }, Qt::SingleShotConnection);
+    controller->rescan();
+    QTRY_VERIFY(!controller->busy());
+    QCOMPARE(observed, QStringList({u"First"_s, u"Second"_s}));
+
+    observed.clear();
+    connect(controller, &AddonController::busyChanged, controller, [controller](bool) {
+        controller->checkForUpdates(u"First"_s);
+        controller->checkForUpdates();
+        controller->checkForUpdates(u"Second"_s);
+    }, Qt::SingleShotConnection);
+    controller->rescan();
+    QTRY_VERIFY(!controller->busy());
+    QCOMPARE(observed, QStringList{u"*"_s});
 }
 
 void TstUi::unknownCatalogVersion()
@@ -1594,6 +1741,8 @@ void TstUi::startupDuringRestore()
     QTRY_COMPARE(checks.size(), closeWindow ? 0 : 1);
     QCoreApplication::processEvents();
     QCOMPARE(checks.size(), closeWindow ? 0 : 1);
+    if (manual)
+        QCOMPARE(due.size(), 1);
 }
 
 
@@ -1712,6 +1861,12 @@ void TstUi::settingsRejectionKeepsProfileAndPreferences()
             pathField = field;
     }
     QVERIFY(pathField);
+    auto *backupField = dialog.findChild<QLineEdit *>(u"backupRoot"_s);
+    QVERIFY(backupField);
+    pathField->clear();
+    QCOMPARE(backupField->text(), backupA);
+    pathField->setText(u" " + canonicalA);
+    QCOMPARE(backupField->text(), backupA);
     pathField->setText(canonicalB);
     auto *buttons = dialog.findChild<QDialogButtonBox *>();
     QVERIFY(buttons);
@@ -1739,6 +1894,30 @@ void TstUi::settingsRejectionKeepsProfileAndPreferences()
     QVERIFY(controller.profileId() != profileA);
     QCOMPARE(controller.encodingMode(), EncodingMode::Utf8);
     QCOMPARE(controller.backupRoot(), backupB);
+    QTRY_VERIFY(!controller.busy());
+
+    SettingsDialog edit(&controller);
+    auto *name = edit.findChild<QLineEdit *>(u"profileName"_s);
+    auto *folder = edit.findChild<QLineEdit *>(u"backupRoot"_s);
+    auto *encoding = edit.findChild<QComboBox *>(u"addonEncoding"_s);
+    auto *editButtons = edit.findChild<QDialogButtonBox *>();
+    QVERIFY(name && folder && encoding && editButtons);
+    name->setText(u"Тестовый клиент"_s);
+    name->setModified(true);
+    folder->setText(tmp.filePath(u"changed"_s));
+    encoding->setCurrentIndex(encoding->findData(QVariant::fromValue(EncodingMode::Cp1251)));
+    editButtons->button(QDialogButtonBox::Ok)->click();
+    QCOMPARE(edit.result(), QDialog::Accepted);
+    QCOMPARE(controller.encodingMode(), EncodingMode::Cp1251);
+    AddonController reopened;
+    QCOMPARE(reopened.addonsRoot(), canonicalB);
+    QCOMPARE(reopened.encodingMode(), EncodingMode::Cp1251);
+    QCOMPARE(reopened.backupRoot(), tmp.filePath(u"changed"_s));
+    const auto profiles = reopened.profiles();
+    const auto profile = std::ranges::find(profiles, reopened.profileId(), &Profile::id);
+    QVERIFY(profile != profiles.end());
+    QCOMPARE(profile->name, u"Тестовый клиент"_s);
+    QCOMPARE(db.setting(u"backupRoot"_s), backupA);
 }
 
 void TstUi::branchChoiceSurvivesProfileReset()

@@ -56,6 +56,7 @@ Result<Writer> openWriteZip(QIODevice &output)
         return static_cast<la_ssize_t>(bytes);
     };
     if (archive_write_set_format_zip(a.get()) != ARCHIVE_OK
+        || archive_write_set_format_option(a.get(), "zip", "hdrcharset", "UTF-8") != ARCHIVE_OK
         || archive_write_set_bytes_in_last_block(a.get(), 1) != ARCHIVE_OK
         || archive_write_open(a.get(), &output, nullptr, write, nullptr) != ARCHIVE_OK)
         return std::unexpected(Error::io(lastError(a.get())));

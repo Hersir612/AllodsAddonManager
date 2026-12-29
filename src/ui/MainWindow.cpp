@@ -198,30 +198,29 @@ void MainWindow::scheduleStartupCheck()
     auto *timer = new QTimer(this);
     timer->setSingleShot(true);
     timer->setObjectName(QStringLiteral("startupCheck"));
-    connect(m_controller, &AddonController::updateCheckStarted, timer, [timer] {
-        timer->stop();
-        timer->deleteLater();
-    });
-    connect(timer, &QTimer::timeout, this, [this, timer] {
-        if (m_closePending) {
-            timer->stop();
-            timer->deleteLater();
-            return;
-        }
-        if (m_controller->busy())
-            return; // inactive single-shot timer is restarted by busyChanged below
-        if (m_controller->installedModel()->rowCount() == 0) {
-            timer->stop();
-            timer->deleteLater();
-            return;
-        }
-        timer->stop();
-        timer->deleteLater();
-        m_controller->checkOnStartup();
-    });
     connect(m_controller, &AddonController::busyChanged, timer, [timer](bool busy) {
         if (!busy && !timer->isActive())
             timer->start(0ms);
+    });
+    const auto finish = [this, timer] {
+        // A synchronous check can become idle before deferred deletion runs.
+        disconnect(m_controller, &AddonController::busyChanged, timer, nullptr);
+        timer->stop();
+        timer->deleteLater();
+    };
+    connect(m_controller, &AddonController::updateCheckStarted, timer, finish);
+    connect(timer, &QTimer::timeout, this, [this, finish] {
+        if (m_closePending) {
+            finish();
+            return;
+        }
+        if (m_controller->busy())
+            return; // The next idle transition restarts this single-shot timer.
+        if (m_controller->installedModel()->rowCount() == 0) {
+            finish();
+            return;
+        }
+        m_controller->checkOnStartup();
     });
     timer->start(700ms);
 }
@@ -373,7 +372,7 @@ QWidget *MainWindow::buildAddonTable(AddonPage *page)
             return;
         }
         if (index.data(AddonTableModel::PhaseRole).toInt() == std::to_underlying(RowPhase::Idle))
-            m_controller->checkForUpdates();
+            m_controller->checkForUpdates(index.data(AddonTableModel::NameRole).toString());
         else
             m_controller->installOrUpdateRow(index.data(AddonTableModel::NameRole).toString());
     });

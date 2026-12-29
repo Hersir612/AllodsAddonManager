@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "application/InstallService.h"
+#include "core/HttpStatus.h"
 #include "core/AddonMatch.h"
 #include "core/FsUtil.h"
 #include "core/ISourceProvider.h"
@@ -13,6 +14,16 @@
 
 namespace aam::InstallService {
 using namespace Qt::StringLiterals;
+
+bool AlloderDownloads::available(Clock::time_point now) const
+{
+    return !m_resume || now >= *m_resume;
+}
+
+void AlloderDownloads::throttle(Clock::time_point now)
+{
+    m_resume = now + kWindow;
+}
 
 Result<std::optional<QString>> catalogTarget(const QList<InstalledAddon> &inventory, const SourceRef &source, const QString &title)
 {
@@ -99,11 +110,29 @@ Reservation::~Reservation()
         m_manager->release(m_keys, m_folder);
 }
 
+namespace {
+void explainDownloadError(Error &error, SourceType type)
+{
+    const auto status = error.httpStatus.value_or(0);
+    if (type == SourceType::Alloder && status == httpStatus::kConflict)
+        error.message = u"The Alloder file changed. Review the current release and try again."_s;
+    if (type == SourceType::Alloder && (status == httpStatus::kUnauthorized || status == httpStatus::kForbidden)) {
+        error = Error::auth(
+                    u"The Alloder download was refused (HTTP %1). The installed version was preserved."_s.arg(
+                        status))
+                    .withStatus(status);
+    }
+}
+} // namespace
+
 QCoro::Task<ResultOfInstall> execute(Installer installer, ISourceProvider *provider, InstallRequest request,
                                      std::optional<ReleaseInfo> preview, Events events, std::stop_token token)
 {
     if (token.stop_requested())
         co_return std::unexpected(Failure{.stage = Stage::Fetch, .error = Error::cancelled()});
+    if (request.ref.type == SourceType::Alloder && (!preview || !preview->alloder))
+        co_return std::unexpected(
+            Failure{.stage = Stage::Fetch, .error = Error::cancelled(u"Alloder.ru agreement required"_s)});
     if (preview) {
         request.release = std::move(*preview);
     } else {
@@ -117,10 +146,23 @@ QCoro::Task<ResultOfInstall> execute(Installer installer, ISourceProvider *provi
         events.resolved(request.release);
     if (token.stop_requested())
         co_return std::unexpected(Failure{.stage = Stage::Install, .error = Error::cancelled()});
+    // A second instance can withdraw consent or accept a different edition
+    // while earlier files of this batch are being installed.
+    if (request.ref.type == SourceType::Alloder) {
+        if (!events.alloder)
+            co_return std::unexpected(
+                Failure{.stage = Stage::Fetch, .error = Error::cancelled(u"Alloder.ru agreement required"_s)});
+        if (const auto valid = events.alloder->verify(); !valid)
+            co_return std::unexpected(Failure{.stage = Stage::Install, .error = valid.error()});
+    }
     request.buildDownload = [provider](const SourceRef &r, const AssetInfo &a) { return provider->buildDownload(r, a); };
+    const auto source = request.ref.type;
     auto result = co_await installer.install(std::move(request), std::move(events.progress), token);
-    if (!result)
-        co_return std::unexpected(Failure{.stage = Stage::Install, .error = std::move(result.error())});
+    if (!result) {
+        auto error = std::move(result.error());
+        explainDownloadError(error, source);
+        co_return std::unexpected(Failure{.stage = Stage::Install, .error = std::move(error)});
+    }
     co_return std::move(*result);
 }
 

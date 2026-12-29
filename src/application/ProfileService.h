@@ -13,6 +13,7 @@ struct Context {
     TextEncoding encoding = TextEncoding::Cp1251;
 };
 
+[[nodiscard]] Result<Context> savePreferences(Database &db, SettingsBatch shared, const Database::ProfileEdit &edit);
 [[nodiscard]] Result<Context> current(const Database &db);
 [[nodiscard]] Result<Context> select(Database &db, const QString &path, Selection selection);
 } // namespace aam::ProfileService

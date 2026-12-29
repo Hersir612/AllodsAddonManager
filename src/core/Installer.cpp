@@ -282,6 +282,8 @@ Result<InstallOutcome> Installer::commit(const InstallRequest &req, const Staged
         a.manifestVersion = root.manifestVersion;
         a.sourceRef = req.ref;
         a.trackedVersion = req.release.version;
+        if (req.ref.type == SourceType::Alloder && req.release.alloder)
+            a.revision = req.release.alloder->revision;
         if (req.release.deployment) {
             a.revision = req.release.deployment->revision;
             for (const auto &[project, dep] : req.release.deployment->dependencies.asKeyValueRange())

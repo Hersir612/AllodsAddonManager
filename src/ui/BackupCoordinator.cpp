@@ -21,6 +21,15 @@
 
 namespace aam {
 
+namespace {
+[[nodiscard]] QString backupProblem(const Error &error)
+{
+    if (error.kind == Error::Kind::BackupLocation)
+        return BackupCoordinator::tr("Choose a ZIP location outside the selected Addons and Configs folders.");
+    return error.message;
+}
+} // namespace
+
 BackupCoordinator::BackupCoordinator(IHttpClient &http, TokenStore &tokens, Database &db,
                                      AddonTableModel *installed, OperationManager *busy,
                                      std::move_only_function<QString()> addonsRoot, QObject *parent)
@@ -130,7 +139,7 @@ QCoro::Task<void> BackupCoordinator::doBackup(QStringList names, std::stop_token
     if (!res) {
         emit status(res.error().kind == Error::Kind::Cancelled
                         ? tr("Cancelled")
-                        : tr("Backup failed: %1").arg(res.error().message));
+                        : tr("Backup failed: %1").arg(backupProblem(res.error())));
         co_return;
     }
 
@@ -209,7 +218,7 @@ QCoro::Task<void> BackupCoordinator::doRestore(BackupService::Archive archive,
     if (!res) {
         emit status(res.error().kind == Error::Kind::Cancelled
                         ? tr("Cancelled")
-                        : tr("Restore failed: %1").arg(res.error().message));
+                        : tr("Restore failed: %1").arg(backupProblem(res.error())));
         if (self && res.error().kind == Error::Kind::RecoveryRequired)
             emit recoveryRequired(res.error());
     } else {

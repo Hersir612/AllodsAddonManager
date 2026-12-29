@@ -148,7 +148,7 @@ void AddonPage::buildActions(Kind kind, AddonController *controller)
         scan->hide();
     m_commands->addWidget(scan);
     auto *check = new QPushButton(tr("Check"), this);
-    connect(check, &QPushButton::clicked, controller, &AddonController::checkForUpdates);
+    connect(check, &QPushButton::clicked, controller, [controller] { controller->checkForUpdates(); });
     m_commands->addWidget(check);
     auto *all = new QPushButton(tr("Update all"), this);
     all->setObjectName(QStringLiteral("primary"));

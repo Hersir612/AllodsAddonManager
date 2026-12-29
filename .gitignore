@@ -9,6 +9,12 @@ compile_commands.json
 # Update-signing private keys / packages must never be committed.
 *.pem
 *.aamupd
+# Keep local Alloder configuration and credentials outside the checkout.
+/aam-auth/
+/alloder
+/deploy/*
+!/deploy/aam-server.service
+!/deploy/aam.nginx.conf.in
 analysis-reports/
 gl-code-quality.json
 __pycache__/

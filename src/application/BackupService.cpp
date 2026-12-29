@@ -11,6 +11,7 @@
 #include <QFileInfo>
 #include <QPointer>
 #include <QStandardPaths>
+#include <QUuid>
 #include <QCoro/QCoroFuture>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -107,12 +108,16 @@ QCoro::Task<Result<Summary>> createAsync(QString root, std::vector<Item> items, 
         if (token.stop_requested())
             return std::unexpected(Error::cancelled());
         const auto stamp = QDateTime::currentDateTime().toString(u"yyyyMMdd-HHmmss"_s);
-        const auto base = snapshot.size() == 1 ? snapshot.front().name : u"AllodsAddons"_s;
-        const auto name = FolderName::parse(base + u"-backup-" + stamp + u".zip");
+        // Keep the final 15 characters of the stem readable by older cloud listings.
+        const auto id = QUuid::createUuid().toString(QUuid::Id128).first(12);
+        const auto suffix = u"-backup-" + id + u'-' + stamp + u".zip";
+        const auto base = snapshot.size() == 1 && snapshot.front().name.size() + suffix.size() <= FolderName::kMaxLength
+            ? snapshot.front().name : u"AllodsAddons"_s;
+        const auto name = FolderName::parse(base + suffix);
         if (!name || root.trimmed().isEmpty() || directory.trimmed().isEmpty())
             return std::unexpected(Error::io(u"Invalid backup path"_s));
         return backup(root, snapshot, QDir(directory).filePath(name->toString()), version,
-                      [&token](qint64, qint64) { return !token.stop_requested(); });
+                      [&token](qint64, qint64) { return !token.stop_requested(); }, Publish::CreateNew);
     });
     co_return co_await qCoro(future).takeResult();
 }

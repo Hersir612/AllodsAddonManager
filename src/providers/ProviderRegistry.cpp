@@ -18,7 +18,9 @@ ProviderRegistry::ProviderRegistry(IHttpClient &http, TokenStore &tokens)
     auto gitlab = std::make_unique<GitLabProvider>(http, tokens);
     m_gitlab = gitlab.get();
     m_providers.push_back(std::move(gitlab));
-    m_providers.push_back(std::make_unique<AlloderProvider>(http));
+    auto alloder = std::make_unique<AlloderProvider>(http);
+    m_alloder = alloder.get();
+    m_providers.push_back(std::move(alloder));
 }
 
 ISourceProvider *ProviderRegistry::resolve(const QString &input) const

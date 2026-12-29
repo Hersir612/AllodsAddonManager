@@ -66,6 +66,7 @@ private slots:
     void roundTripsAddons();
     void upsertReplacesByName();
     void settingsAreStoredTogetherOrNotAtAll();
+    void profileReadFailureRollsBackPreferences();
     void commitFailureRollsBackAndConnectionSurvives();
     void revisionsRoundTripThroughTheDatabase();
     void legacyEmptyKeyRevisionMigratesIntoRevision();
@@ -78,6 +79,42 @@ private slots:
     void openFailureIsAnErrorWithTheReason();
     void readsADatabaseWrittenByV043();
 };
+
+void TstDatabase::profileReadFailureRollsBackPreferences()
+{
+    using namespace Qt::StringLiterals;
+    const QTemporaryDir tmp;
+    const auto file = tmp.filePath(u"profiles.db"_s);
+    Database db;
+    QVERIFY(db.open(file));
+    const auto first = tmp.filePath(u"First/Addons"_s);
+    const auto second = tmp.filePath(u"Second/Addons"_s);
+    QVERIFY(db.selectProfile(first, ProfileSelection::Remember));
+    const auto id = db.profileId();
+    QVERIFY(db.selectProfile(second, ProfileSelection::Session));
+    QVERIFY(db.selectProfile(first, ProfileSelection::Remember));
+    QVERIFY(db.setSetting(u"shared"_s, u"old"_s));
+    // SQLite rejects a compound SELECT with more than 500 terms.
+    const QStringList excessive(1000, u"addonsRoot"_s);
+    QVERIFY(!db.selectProfileWithSettings(second, ProfileSelection::Remember, excessive));
+    QCOMPARE(db.profileId(), id);
+    Database afterSwitch;
+    QVERIFY(afterSwitch.open(file));
+    QCOMPARE(afterSwitch.profileId(), id);
+    for (const auto &path : {second, tmp.filePath(u"Third/Addons"_s), first}) {
+        Database::ProfileEdit edit{.root = path, .name = u"Renamed"_s, .values = {{u"backupRoot"_s, u"copies"_s}}};
+        const auto saved = db.savePreferences({{u"shared"_s, u"new"_s}}, edit, excessive);
+        QVERIFY(!saved);
+        QCOMPARE(db.profileId(), id);
+        QCOMPARE(db.setting(u"shared"_s), u"old"_s);
+        Database reopened;
+        QVERIFY(reopened.open(file));
+        QCOMPARE(reopened.profileId(), id);
+        QCOMPARE(reopened.profiles().size(), 2);
+        QCOMPARE(reopened.profiles().first().name, u"First"_s);
+        QVERIFY(reopened.setting(u"backupRoot"_s).isEmpty());
+    }
+}
 
 void TstDatabase::roundTripsAddons()
 {

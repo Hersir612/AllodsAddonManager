@@ -33,6 +33,7 @@ struct Error {
         Auth,        // credentials missing or rejected — the user can fix this
         RateLimited,
         Io,          // the local file system
+        BackupLocation, // the ZIP would be inside a selected backup or restore folder
         RecoveryRequired, // one or more paths need manual filesystem recovery
         Cancelled,
         Integrity,   // a signature or checksum did not verify — nobody is asked for a token

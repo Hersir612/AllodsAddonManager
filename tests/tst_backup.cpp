@@ -65,6 +65,117 @@ private slots:
     void roundTrip();
     void brokenEntrySourceDoesNotBlockRestore();
     void selectiveRestore();
+    void nestedArchive_data()
+    {
+        QTest::addColumn<QString>("section");
+        QTest::newRow("files") << u"Addons"_s;
+        QTest::newRow("settings") << u"Configs"_s;
+    }
+
+    void nestedArchive()
+    {
+        QFETCH(QString, section);
+        const QTemporaryDir tmp;
+        const auto root = makeTree(tmp.path());
+        const auto configs = BackupService::configsRootFor(root);
+        const auto parent = section == u"Addons" ? root : configs;
+        const auto zip = parent + u"/Alpha/backups/my.zip";
+        const std::vector<BackupService::Item> items{{.name = u"Alpha"_s, .version = {}, .source = {}}};
+        writeFile(root + u"/Alpha/file", "old");
+        writeFile(configs + u"/Alpha/user.cfg", "old");
+        const auto create = BackupService::backup(root, items, zip, u"1"_s);
+        QVERIFY(!create);
+        QCOMPARE(create.error().kind, Error::Kind::BackupLocation);
+        QVERIFY(!QFileInfo::exists(QFileInfo(zip).absolutePath()));
+        QVERIFY(BackupService::backup(root, items, parent + u"/Alpha2/my.zip", u"1"_s));
+        QVERIFY(QDir().mkpath(QFileInfo(zip).absolutePath()));
+        QVERIFY(test::makeZip(zip, {{u"Addons/Alpha/file"_s, "new"}, {u"Configs/Alpha/user.cfg"_s, "new"}}));
+        const auto original = readFile(zip);
+        const auto restore = BackupService::restore(zip, root, {u"Alpha"_s});
+        QVERIFY(!restore);
+        QCOMPARE(restore.error().kind, Error::Kind::BackupLocation);
+        QCOMPARE(readFile(root + u"/Alpha/file"), "old");
+        QCOMPARE(readFile(configs + u"/Alpha/user.cfg"), "old");
+        using enum BackupService::Parts;
+        const auto other = section == u"Addons" ? Settings : Files;
+        QVERIFY(BackupService::restoreSelected(zip, root, {{u"Alpha"_s, other}}));
+        QCOMPARE(readFile(zip), original);
+    }
+
+    void archiveUnderAlias()
+    {
+#ifndef Q_OS_WIN
+        const QTemporaryDir tmp;
+        const auto root = makeTree(tmp.path());
+        const auto alias = tmp.filePath(u"alias"_s);
+        writeFile(root + u"/A/file", "old");
+        QVERIFY(QFile::link(root + u"/A", alias));
+        const auto zip = alias + u"/absent/my.zip";
+        const std::vector<BackupService::Item> items{{.name = u"A"_s, .version = {}, .source = {}}};
+        QVERIFY(!BackupService::backup(root, items, zip, u"1"_s));
+        QVERIFY(!QFileInfo::exists(alias + u"/absent"));
+
+        const auto link = tmp.filePath(u"link"_s);
+        QVERIFY(QFile::link(root, link));
+        const auto real = BackupService::configsRootFor(root) + u"/A/my.zip";
+        const auto viaParent = link + u"/../Configs/A/my.zip";
+        QVERIFY(!BackupService::backup(root, items, viaParent, u"1"_s));
+        QVERIFY(QDir().mkpath(QFileInfo(real).path()));
+        QVERIFY(test::makeZip(real, {{u"Configs/A/user.cfg"_s, "new"}}));
+        const auto restored = BackupService::restore(viaParent, root);
+        QVERIFY(!restored);
+        QCOMPARE(restored.error().kind, Error::Kind::BackupLocation);
+        QVERIFY(QFileInfo::exists(real));
+#endif
+    }
+
+    void unicodeZipNames()
+    {
+        const QTemporaryDir tmp;
+        const auto root = makeTree(tmp.path());
+        const auto copy = makeTree(tmp.filePath(u"copy"_s));
+        const auto file = u"/Alpha/тест.lua"_s;
+        const auto lua = u"-- Привет"_s.toUtf8();
+        const auto cfg = QByteArray::fromHex("cff0e8e2e5f2");
+        const auto zip = tmp.filePath(u"copy.zip"_s);
+        writeFile(root + file, lua);
+        writeFile(BackupService::configsRootFor(root) + u"/Alpha/user.cfg", cfg);
+        const std::vector<BackupService::Item> items{{.name = u"Alpha"_s, .version = {}, .source = {}}};
+        QVERIFY(BackupService::backup(root, items, zip, u"1"_s));
+        const auto bytes = readFile(zip);
+        const auto index = bytes.lastIndexOf((u"Addons" + file).toUtf8());
+        // The central directory name follows the 46-byte header. Bit 11 is UTF-8.
+        QVERIFY(index >= 46);
+        QCOMPARE(bytes.mid(index - 46, 4), QByteArray::fromHex("504b0102"));
+        QVERIFY((static_cast<unsigned char>(bytes.at(index - 46 + 9)) & 8U) != 0U);
+        QVERIFY(BackupService::restore(zip, copy));
+        QCOMPARE(readFile(copy + file), lua);
+        QCOMPARE(readFile(BackupService::configsRootFor(copy) + u"/Alpha/user.cfg"), cfg);
+    }
+
+    void invalidManifest_data()
+    {
+        QTest::addColumn<QByteArray>("bytes");
+        QTest::newRow("empty") << QByteArray();
+        QTest::newRow("truncated") << QByteArray("{");
+        QTest::newRow("array") << QByteArray("[]");
+        QTest::newRow("no layout") << QByteArray("{}");
+    }
+
+    void invalidManifest()
+    {
+        QFETCH(QByteArray, bytes);
+        const QTemporaryDir tmp;
+        const auto root = makeTree(tmp.path());
+        const auto zip = tmp.filePath(u"copy.zip"_s);
+        writeFile(root + u"/A/file", "old");
+        QVERIFY(test::makeZip(zip, {{u"Addons/A/file"_s, "new"}, {u"aam-backup.json"_s, bytes}}));
+        const auto inspected = BackupService::inspect(zip);
+        QVERIFY(!inspected);
+        QCOMPARE(inspected.error().kind, Error::Kind::Parse);
+        QVERIFY(!BackupService::restore(zip, root));
+        QCOMPARE(readFile(root + u"/A/file"), "old");
+    }
     void mixedComponents()
     {
         const QTemporaryDir tmp;
@@ -111,6 +222,10 @@ private slots:
         QCOMPARE(readFile(configs + u"/B/cfg"_s), "old");
 
         // The CLI's name-only selection still asks for all available parts.
+        const auto missing = BackupService::restore(zip, root, {u"A"_s, u"Unknown"_s});
+        QVERIFY(!missing);
+        QCOMPARE(missing.error().kind, Error::Kind::NotFound);
+        QCOMPARE(readFile(root + u"/A/file"), "old");
         const auto restored = BackupService::restore(zip, root, {u"A"_s, u"B"_s});
         QVERIFY(restored);
         QCOMPARE(entryNames(*restored), QStringList({u"A"_s, u"B"_s}));
@@ -131,6 +246,8 @@ private slots:
         QVERIFY(!original.isEmpty());
 
         writeFile(root + u"/A/file"_s, "new");
+        QVERIFY(!BackupService::backup(root, items, zip, u"2"_s, {}, BackupService::Publish::CreateNew));
+        QCOMPARE(readFile(zip), original);
         const auto cancelled = BackupService::backup(root, items, zip, u"2"_s,
                                                      [](qint64, qint64) { return false; });
         QVERIFY(!cancelled);

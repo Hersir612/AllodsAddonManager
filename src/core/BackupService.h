@@ -75,11 +75,13 @@ using Progress = std::function<bool(qint64 done, qint64 total)>;
 
 // --- Operations ----------------------------------------------------------
 
+enum class Publish { Replace, CreateNew };
+
 // Zip each item's Addons/<name> and Configs/<name> into destZip with a
 // manifest. Items with neither directory present are skipped.
 [[nodiscard]] Result<Summary> backup(
     const QString &addonsRoot, const std::vector<Item> &items, const QString &destZip,
-    const QString &toolVersion, const Progress &progress = {});
+    const QString &toolVersion, const Progress &progress = {}, Publish publish = Publish::Replace);
 
 // Read a backup zip's manifest and list what it holds.
 [[nodiscard]] Result<Contents> inspect(const QString &zipPath, const std::stop_token &token = {});

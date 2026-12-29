@@ -15,6 +15,10 @@ Development takes place on GitLab. GitHub mirrors the source and releases starti
 
 ![Installed tab](docs/screenshot-installed.png)
 
+## Alloder.ru
+
+AAM uses an [Alloder service](docs/ALLODER.md) for catalog pages, addon details, version checks and cached archives. The desktop client reads the [Alloder.ru user agreement](https://alloder.ru/terms) directly. It records the installed file identity to detect replacements even when the version label stays the same. Review the author and license before downloading. Settings → Sources lets you review the current agreement and withdraw consent.
+
 ## Features
 
 - **Game profiles.** Use the client selector in the toolbar to switch installations. In **Settings → General**,
@@ -38,7 +42,7 @@ Development takes place on GitLab. GitHub mirrors the source and releases starti
   **Update all** covers every available update, including hidden rows. Open **•••** for reinstall,
   folder access, source linking or removal. **Activity** keeps the last 500 lines of results for the
   session and shows live progress separately. The initial check waits for a busy catalog to finish.
-  A manual check satisfies the pending startup check. Cancelling a retry preserves the prior result.
+  A full manual check satisfies the pending startup check. Cancelling a retry preserves the prior result.
 - **Browse.** Search the catalog, inspect the installed and available versions, select a download
   source, and read the description, screenshots and history. The details panel moves to the right
   at 1100 logical pixels and otherwise sits below the table. Use **Details** to hide it.
@@ -51,8 +55,10 @@ Development takes place on GitLab. GitHub mirrors the source and releases starti
   AAM stages every selected component before replacing any folder. If a requested component is missing,
   the restore stops. A settings-only restore preserves the installed version, source and commit IDs.
   File restores update matching tracked folders together in one database transaction.
-  Unchecked folders stay untouched. Failed swaps roll back together. A cancelled
-  or failed backup preserves the previous ZIP at the same path. The CLI syntax and ZIP format are unchanged.
+  Unchecked folders stay untouched. Failed swaps roll back together. Save the ZIP outside the
+  selected addon and settings folders. Each automatic copy gets a unique name ending in
+  `yyyyMMdd-HHmmss.zip`. ZIP entry names use UTF-8. File contents keep their original bytes.
+  A cancelled or failed backup preserves the previous ZIP at the same path.
 - **Cloud storage.** Yandex.Disk and Nextcloud use WebDAV. A cloud archive downloads once to a
   temporary folder for preview and restore. A failed upload leaves the local copy intact.
   AAM reports incomplete WebDAV XML as an error so you can retry the listing.
@@ -91,9 +97,10 @@ selector sits in the main toolbar next to **Backups**; adding, removing and link
 
 ## Requirements
 
-- Qt 6.12+ (`Widgets Network Sql Concurrent`), CMake 3.28+, Ninja, libarchive, **OpenSSL** (libcrypto).
+- Qt 6.12+ (`Widgets Network Sql Concurrent`), CMake 3.28+, Ninja, libarchive, libxml2, **OpenSSL** (libcrypto).
 - A C++26 compiler: GCC 16 or clang 23 (the Windows build is mingw-w64 GCC 16).
-- QCoro is fetched automatically by CMake (`FetchContent`).
+- CMake fetches QCoro and, when building tests, Catch2 3.16.1. The QCoro revision and the SHA-256 digest of the Catch2 archive are pinned.
+- The [Alloder service](docs/ALLODER.md) requires Linux, Boost 1.86+ with Boost.JSON, libarchive and OpenSSL.
 - *Optional:* **QtKeychain** (OS secret store for tokens); **Qt LinguistTools** for compiling the bundled
   translations — `lupdate`/`lrelease` need `libQt6Qml`, so install **qt6-declarative**; without them the build
   still succeeds and the UI stays English. **NSIS** (`makensis`) only to build the Windows installer.
@@ -101,7 +108,8 @@ selector sits in the main toolbar next to **Backups**; adding, removing and link
 Arch Linux:
 
 ```sh
-sudo pacman -S cmake ninja qt6-base qt6-tools qt6-declarative qt6-svg libarchive openssl
+sudo pacman -S cmake ninja qt6-base qt6-tools qt6-declarative qt6-svg libarchive libxml2 openssl
+sudo pacman -S boost boost-libs # for the Alloder service and its tests
 sudo pacman -S qtkeychain-qt6   # optional — OS secret store for tokens
 sudo pacman -S nsis             # optional — only to build the Windows setup.exe
 ```
@@ -109,7 +117,7 @@ sudo pacman -S nsis             # optional — only to build the Windows setup.e
 ## Build
 
 ```sh
-cmake --preset linux-debug      # configures Ninja + fetches QCoro
+cmake --preset linux-debug      # configures Ninja and fetches dependencies
 cmake --build build/linux-debug
 ```
 
@@ -128,7 +136,7 @@ libarchive. Qt's host tools (moc/rcc/lrelease) come from native Qt via `QT_HOST_
 
 ```sh
 # toolchain + cross deps (AUR; trim the cross Qt6 deps — see cmake/toolchain notes):
-#   mingw-w64-gcc (repo) + mingw-w64-qt6-base, mingw-w64-libarchive (AUR)
+#   mingw-w64-gcc (repo) + mingw-w64-qt6-base, mingw-w64-libarchive, mingw-w64-libxml2 (AUR)
 cmake --preset windows-cross
 cmake --build --preset windows-cross         # -> build/windows-cross/allods-addon-manager.exe (PE32+, GUI)
 scripts/windeploy-cross.sh                    # -> dist/windows/  (exe + Qt/libarchive DLLs + plugins + translations)
@@ -148,7 +156,8 @@ packaged — plus `Qt6Test.dll`, which is deliberately not in the shipped bundle
 set -eu
 scratch=$(mktemp -d)
 cp -r dist/windows "$scratch/bundle"
-cp build/windows-cross/tst_*.exe /usr/x86_64-w64-mingw32/bin/Qt6Test.dll "$scratch/bundle/"
+cp build/windows-cross/tst_*.exe build/windows-cross/alloder_checks.exe "$scratch/bundle/"
+cp /usr/x86_64-w64-mingw32/bin/Qt6Test.dll "$scratch/bundle/"
 cd "$scratch/bundle"
 export WINEPREFIX="$scratch/wine" WINEDEBUG=-all QT_QPA_PLATFORM=windows
 export WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder.exe='
@@ -158,6 +167,8 @@ xvfb-run -a -s '-screen 0 1280x800x24 -extension GLX -nolisten tcp' sh -ec '
     wine "./$t" -o "$t.txt,txt"
     grep "^Totals" "$t.txt"
   done
+  wine ./alloder_checks.exe -o catch.log
+  cat catch.log
 '
 ```
 
@@ -211,6 +222,8 @@ profile’s encoding with the same fallback. Pass `--cp1251` to override it for 
 Use **Find game** or select the game or Addons folder manually. If one client was
 detected, AAM already shows its addons. Switch clients with the toolbar **Game client** selector and use
 **Manage profiles…** in that selector (or **Settings → General**) to add or remove profiles.
+Edit the active profile to change its name, addon encoding or backup folder. Clear the backup
+folder to use the profile default. Selecting an existing client loads that client's own settings.
 **Browse** works before setup. Open **Settings** to
 change folders, language, sources, cloud storage or application updates.
 
@@ -233,6 +246,8 @@ The GUI and `--browse` use the same SQLite settings. For new installs, authors t
 followed by your GitLab namespace, alloder.ru and global GitHub results. Leave the GitLab namespace blank
 to disable browsing that server. You can re-enable a previous namespace explicitly.
 GitLab links, branch archives and the manager's self-update feed still work independently.
+If GitLab cannot list projects or read a project's tree or release, the catalog shows a warning
+and keeps the results it could load. The CLI reports the same warnings during `--browse`.
 The catalog source filter includes all offers for a project. Filtering for GitLab keeps the
 selected download source. To use a GitLab branch, choose GitLab in the Source column.
 
@@ -242,9 +257,13 @@ a ZIP or PAK asset. The newest packaged stable release wins, with a labelled pre
 A direct repository link can still install a tag when there are no releases. The installer checks the
 game manifest before replacing any installed files.
 
-Browsing, installs and automatic checks share a one-hour GitHub disk cache. **Check** requests fresh
-release information for installed GitHub addons, even within that hour. A successful check also updates
-the open catalog for the matching source. The catalog labels versions from the built-in index and
+Browsing, installs and automatic checks share a one-hour GitHub disk cache. **Check** in an installed
+addon's row checks only that addon. Clicks on different rows run in order, even during a rescan.
+A full manual check from the toolbar covers all rows and supersedes queued row checks. The first manual check
+requests current releases even after a background refresh. For one minute after a successful manual
+check, repeated clicks in the same session reuse the result for that GitHub repository and account.
+Repeats do not extend the minute. A successful check also updates the open catalog for the matching
+source. The catalog labels versions from the built-in index and
 expired cache until an API response replaces them. Different sources can publish at different times.
 GitHub API calls run at most four at a time. Discovery leaves six requests for direct lookups once GitHub reports its quota.
 When the quota runs low, the catalog keeps the saved data and reports a local retry time.
@@ -261,7 +280,8 @@ and other servers are excluded.
 
 ### Installing from a GitLab branch
 
-Enable **Settings → Sources → Allow installation from GitLab branches**. Select GitLab in
+To list projects in Browse, enter a GitLab user or group such as `team` in **Settings → Sources →
+GitLab browse namespace**. Enable **Allow installation from GitLab branches**. Select GitLab in
 the Source column, then **Choose branch…** in the catalog details or the installed addon's
 **•••** menu. **Add by URL** also offers this choice for a GitLab project, even without
 a browse namespace. For private repositories configure the host token with read access to
@@ -327,6 +347,8 @@ The same binary exposes commands used during development and for scripting:
 allods-addon-manager --scan   "<addonsRoot>"                       # list installed and detect game paths
 allods-addon-manager --latest OLDodin/UniverseMeter                # GitHub
 allods-addon-manager --latest gitlab:gitlab.example.org/18     # GitLab (…/18@main:src/Foo for branch mode)
+allods-addon-manager --alloder-terms                              # review the live edition and its digest
+allods-addon-manager --install alloder:1 <addonsRoot> --accept-alloder-terms=<digest>
 allods-addon-manager --latest alloder:1                            # alloder.ru
 allods-addon-manager --browse                                      # configured catalog, preferred source first
 allods-addon-manager --browse "target"                             # search the catalog
@@ -357,6 +379,10 @@ allods-addon-manager --verify-update <pkg.aamupd>
 For `--backup`, each requested name must identify one installed folder. You can use its folder name
 or the addon name from its manifest. An unknown or ambiguous name stops the command before it writes
 the ZIP. Omit the names to include every detected folder.
+
+For `--restore`, every requested folder must be present in the archive. AAM checks the whole list
+before replacing any files. Move the archive outside the folders being restored first. Archives
+without `aam-backup.json` remain supported. An empty, truncated or duplicate manifest stops the restore.
 
 ## Architecture
 
@@ -411,6 +437,12 @@ cmake --preset linux-debug && cmake --build --preset linux-debug
 ctest --preset linux-debug
 ```
 
+Catch2 exercises the Alloder client through its CLI, catalog and Qt installation dialogs with local
+fixtures. To include server tests on Linux, configure the same preset with `-DAAM_BUILD_SERVER=ON`.
+The server cases use controlled replies, clocks and DNS callbacks. Run both groups with
+`ctest --test-dir build/linux-debug -R '^(alloder_checks|tst_server)$' --output-on-failure`.
+No Alloder account or external HTTP service is needed to run them.
+
 QtTest covers version comparison, both manifest layouts, folder and path validation, archive inspection,
 extraction and rollback. Installer tests use a fake HTTP client to exercise bundles, cancellation and
 failure handling. Networking tests cover provider responses, token scoping, WebDAV and redirects on a
@@ -450,13 +482,17 @@ runs the suites under ASan + UBSan, and gates every push on:
 Run locally (needs `clang` + `cppcheck`; the clang preset must be built, the tests include moc output):
 
 ```sh
-cmake --preset linux-clang && cmake --build --preset linux-clang
+cmake --preset linux-clang -DAAM_BUILD_SERVER=ON && cmake --build --preset linux-clang
 run-clang-tidy -p build/linux-clang -quiet -header-filter="$PWD/(src|tests)/" "$PWD/(src|tests)/.*\.cpp$"
 cppcheck --project=build/linux-clang/compile_commands.json --file-filter="$PWD/src/*" \
   --enable=warning --library=qt --inline-suppr --suppressions-list=cppcheck-suppressions.txt
 ```
 
 ## Status
+
+**v0.11.0** — Alloder downloads use the AAM service and a shared archive cache. The client
+reviews the agreement, author and license and can detect a replaced file with the same version.
+The release also improves profile settings, catalog refreshes, backups and Windows update rollback.
 
 **v0.10.0** — Game client profiles isolate installed versions, sources, encodings and backup folders,
 with automatic database migration and recovery of interrupted file operations. Shared application

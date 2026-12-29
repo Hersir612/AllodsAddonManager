@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/SettingsDialog.h"
 #include "ui/SettingsKeys.h"
+#include "application/BackupService.h"
 #include "core/Defaults.h"
 
 #include "ui/Theme.h"
+#include "ui/AlloderDialog.h"
+#include "ui/QtChild.h"
 
 #include "core/PathDetector.h"
 #include "core/RemoteStorage.h"
@@ -36,7 +39,8 @@
 #include <QScrollArea>
 
 #include <concepts>
-#include <algorithm>
+#include <memory>
+#include <stop_token>
 
 namespace aam {
 
@@ -103,7 +107,18 @@ QWidget *SettingsDialog::buildGeneralPage()
     pathRow->addWidget(pickGame);
     general->addRow(tr("Addons folder:"), pathRow);
 
-    m_backupPath = new QLineEdit(m_controller->backupRoot(), this);
+    const auto configured = m_controller->configuredBackupRoot();
+    const auto fallback = BackupService::defaultDirectory(m_controller->profileId());
+    m_backupPath = new QLineEdit(configured, this);
+    m_backupPath->setPlaceholderText(fallback);
+    connect(m_path, &QLineEdit::textChanged, this, [this, configured, fallback](const QString &path) {
+        const auto root = path.trimmed();
+        const bool current = root.isEmpty() || QFileInfo(root) == QFileInfo(m_controller->addonsRoot());
+        if (!m_backupPath->isModified())
+            m_backupPath->setText(current ? configured : QString());
+        m_backupPath->setPlaceholderText(current ? fallback : QString());
+    });
+    m_backupPath->setObjectName(QStringLiteral("backupRoot"));
     m_backupPath->setToolTip(tr("Where 'Backup All' / 'Backup Selected' write their .zip files."));
     auto *browseBackup = new QPushButton(tr("Browse…"), this);
     connect(browseBackup, &QPushButton::clicked, this, &SettingsDialog::browseForBackupFolder);
@@ -146,11 +161,12 @@ void SettingsDialog::addProfileControls(QFormLayout *layout)
     layout->addRow(tr("Client name:"), row);
     connect(add, &QPushButton::clicked, this, [this] {
         const auto dir = QFileDialog::getExistingDirectory(this, tr("Select the Addons folder"));
-        if (dir.isEmpty())
+        if (dir.isEmpty() || QFileInfo(dir) == QFileInfo(m_controller->addonsRoot()))
             return;
         m_path->setText(dir);
         m_profileName->clear();
         m_backupPath->clear();
+        m_backupPath->setPlaceholderText({});
         m_profileName->setFocus();
     });
     connect(remove, &QPushButton::clicked, this, &SettingsDialog::removeProfile);
@@ -288,7 +304,43 @@ QWidget *SettingsDialog::buildSourcesPage()
     connect(m_branchPicker, &QCheckBox::toggled, hint, refreshHint);
     connect(m_gitlabNamespace, &QLineEdit::textChanged, hint, refreshHint);
     refreshHint();
+    buildAlloderActions(*sources, *sourcesPage);
     return sourcesPage;
+}
+
+void SettingsDialog::buildAlloderActions(QFormLayout &sources, QWidget &sourcesPage)
+{
+    auto alloder = std::make_unique<QHBoxLayout>();
+    auto *view = makeQtChild<QPushButton>(sourcesPage, tr("View user agreement…"));
+    auto *revoke = makeQtChild<QPushButton>(sourcesPage, tr("Withdraw consent"));
+    alloder->addWidget(view);
+    alloder->addWidget(revoke);
+    connect(view, &QPushButton::clicked, this, [this, view] {
+        view->setEnabled(false);
+        const std::stop_source stop;
+        const auto closed = connect(this, &QDialog::finished, this, [source = stop] mutable { source.request_stop(); });
+        QCoro::connect(m_controller->alloderTerms(stop.get_token()), this, [this, view, closed](Result<AlloderTerms> terms) {
+            QObject::disconnect(QMetaObject::Connection(closed));
+            view->setEnabled(true);
+            if (!terms && terms.error().kind == Error::Kind::Cancelled)
+                return;
+            if (!terms) {
+                QMessageBox::warning(this, tr("Alloder.ru"), tr("Cannot load the current user agreement."));
+                return;
+            }
+            AlloderDialog dialog(*terms, {}, false, this);
+            dialog.exec();
+        });
+    });
+    connect(revoke, &QPushButton::clicked, this, [this, revoke] {
+        if (const auto result = m_controller->revokeAlloder(); !result) {
+            QMessageBox::warning(this, tr("Alloder.ru"), result.error().message);
+            return;
+        }
+        revoke->setText(tr("Consent withdrawn"));
+        revoke->setEnabled(false);
+    });
+    sources.addRow(QStringLiteral("Alloder.ru"), alloder.release());
 }
 
 QWidget *SettingsDialog::buildCloudPage()
@@ -450,8 +502,10 @@ void SettingsDialog::browseForBackupFolder()
 {
     const QString dir = QFileDialog::getExistingDirectory(this, tr("Select the backups folder"),
                                                           m_backupPath->text());
-    if (!dir.isEmpty())
+    if (!dir.isEmpty()) {
         m_backupPath->setText(dir);
+        m_backupPath->setModified(true);
+    }
 }
 
 void SettingsDialog::updateRemoteFields()
@@ -493,23 +547,6 @@ bool SettingsDialog::validFields()
     return true;
 }
 
-// Switching to an existing profile must preserve its own backup and encoding preferences.
-std::optional<bool> SettingsDialog::selectClient()
-{
-    const auto root = m_path->text().trimmed();
-    const bool switching = !root.isEmpty() && root != m_controller->addonsRoot();
-    const auto previous = m_controller->profiles();
-    if (switching) {
-        if (auto result = m_controller->selectProfile(root); !result) {
-            QMessageBox::warning(this, tr("Settings"), result.error().message);
-            return std::nullopt;
-        }
-    }
-    const auto active = m_controller->profileId();
-    const auto found = std::ranges::find(previous, active, &Profile::id);
-    return found != previous.end() && !found->root.isEmpty();
-}
-
 std::optional<CatalogSettings::InvalidAuthors> SettingsDialog::authorPolicy(const CatalogSettings &config)
 {
     // Resolve interactive validation before switching the profile, so answering
@@ -527,23 +564,6 @@ std::optional<CatalogSettings::InvalidAuthors> SettingsDialog::authorPolicy(cons
     return CatalogSettings::InvalidAuthors::Replace;
 }
 
-bool SettingsDialog::applyPreferences(const CatalogSettings &config, bool existingProfile,
-                                      CatalogSettings::InvalidAuthors policy)
-{
-    const auto previousRoot = m_controller->addonsRoot();
-    const auto mode = existingProfile ? m_controller->encodingMode() : m_addonEncoding->currentData().value<EncodingMode>();
-    const auto saved = m_controller->savePreferences(config, mode, policy);
-    if (saved)
-        return true;
-    QString message = saved.error().message;
-    if (m_controller->addonsRoot() != previousRoot) {
-        if (const auto reverted = m_controller->selectProfile(previousRoot); !reverted)
-            message += u'\n' + reverted.error().message;
-    }
-    QMessageBox::warning(this, tr("Settings"), message);
-    return false;
-}
-
 void SettingsDialog::apply()
 {
     if (!validFields())
@@ -557,9 +577,17 @@ void SettingsDialog::apply()
     const auto policy = authorPolicy(config);
     if (!policy)
         return;
-    const auto existing = selectClient();
-    if (!existing || !applyPreferences(config, *existing, *policy))
+    const auto name = m_profileName->text().trimmed();
+    const AddonController::ClientEdit edit{
+        .root = m_path->text().trimmed(),
+        .name = m_profileName->isModified() && !name.isEmpty() ? std::optional(name) : std::nullopt,
+        .backupRoot = m_backupPath->text().trimmed(),
+        .encoding = m_addonEncoding->currentData().value<EncodingMode>(),
+    };
+    if (const auto saved = m_controller->savePreferences(config, edit, *policy); !saved) {
+        QMessageBox::warning(this, tr("Settings"), saved.error().message);
         return;
+    }
 
     if (m_autoUpdate->isChecked() != UpdateChecker::autoUpdateEnabled())
         m_controller->updater()->setAutoUpdateEnabled(m_autoUpdate->isChecked());
@@ -581,16 +609,6 @@ void SettingsDialog::apply()
     rc.remoteDir = m_remoteDir->text().trimmed();
     m_controller->setRemoteConfig(rc);
 
-    if (!*existing) {
-        const auto name = m_profileName->text().trimmed();
-        if (m_profileName->isModified() && !name.isEmpty()) {
-            if (auto result = m_controller->renameProfile(m_controller->profileId(), name); !result) {
-                QMessageBox::warning(this, tr("Settings"), result.error().message);
-                return;
-            }
-        }
-        m_controller->setBackupRoot(m_backupPath->text().trimmed());
-    }
     auto stored = m_controller->tokens()->setToken(Defaults::kGitHubHost,
                                                    m_githubToken->text().trimmed());
     if (stored && !m_gitlabHost->text().trimmed().isEmpty())

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core/ISourceProvider.h"
+#include "providers/Catalog.h"
 
 #include <QList>
 #include <QMap>
@@ -50,6 +51,7 @@ public:
     [[nodiscard]] Result<SourceRef> parseRef(const QString &input) const override;
     [[nodiscard]] QCoro::Task<Result<ReleaseInfo>> fetchLatest(SourceRef ref, std::stop_token token = {}) override;
     [[nodiscard]] QCoro::Task<Result<std::vector<AddonInfo>>> search(QString query, std::stop_token token = {}) override;
+    [[nodiscard]] QCoro::Task<CatalogResult> searchCatalog(QString query, std::stop_token token);
     [[nodiscard]] HttpRequest buildDownload(const SourceRef &ref, const AssetInfo &asset) const override;
 
 private:
@@ -93,14 +95,15 @@ private:
     [[nodiscard]] static HttpRequest browseRequest(QUrl url, const BrowseSource &source);
     [[nodiscard]] static std::vector<ProjectProbe> projectsToProbe(const QJsonArray &projects,
         const BrowseSource &source, const QString &query);
-    [[nodiscard]] QCoro::Task<std::vector<AddonInfo>> probeProjects(std::vector<ProjectProbe> projects, std::stop_token token);
+    [[nodiscard]] QCoro::Task<CatalogResult> probeProjects(std::vector<ProjectProbe> projects, std::stop_token token);
     // Probe one namespace project: is it an addon, and at what version? Returns an
-    // AddonInfo or nullopt.
-    [[nodiscard]] QCoro::Task<std::optional<AddonInfo>> probeAddon(ProjectProbe project, std::stop_token token);
+    // AddonInfo, nullopt for a non-addon, or a diagnostic for a failed probe.
+    using ProbeResult = Result<std::optional<AddonInfo>>;
+    [[nodiscard]] QCoro::Task<ProbeResult> probeAddon(ProjectProbe project, std::stop_token token);
     // Addon test: does `branch` carry an AddonDesc.(UIAddon).xdb manifest at the
     // root or under a conventional source dir (src/, probe/)? A GitLab release
     // alone doesn't make a project an addon — non-addon repos cut releases too.
-    [[nodiscard]] QCoro::Task<bool> hasAddonManifest(BrowseSource source, qint64 id, QString branch, std::stop_token token);
+    [[nodiscard]] QCoro::Task<Result<bool>> hasAddonManifest(BrowseSource source, qint64 id, QString branch, std::stop_token token);
     void applyAuth(HttpRequest &req, const QString &host) const;
 
     IHttpClient &m_http;

@@ -1,14 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "application/AlloderTerms.h"
 #include "application/OperationManager.h"
 #include "application/UpdateService.h"
 #include "core/Installer.h"
+
+#include <chrono>
 
 namespace aam {
 class ISourceProvider;
 
 namespace InstallService {
+// Rate limits are enforced at the service. Pause retries locally after a 429.
+class AlloderDownloads {
+public:
+    using Clock = std::chrono::steady_clock;
+    [[nodiscard]] bool available(Clock::time_point now = Clock::now()) const;
+    void throttle(Clock::time_point now = Clock::now());
+
+private:
+    static constexpr auto kWindow = std::chrono::minutes(1);
+    std::optional<Clock::time_point> m_resume;
+};
+
 // Catalog names may be localized or use different word separators. An explicit
 // row selection, in contrast, must still exist under the original identity.
 [[nodiscard]] Result<std::optional<QString>> catalogTarget(const QList<InstalledAddon> &inventory, const SourceRef &source,
@@ -37,6 +52,7 @@ private:
 struct Events {
     std::move_only_function<void(const ReleaseInfo &)> resolved;
     Installer::ProgressFn progress;
+    std::optional<AlloderApproval> alloder = std::nullopt;
 };
 
 enum class Stage { Fetch, Install };

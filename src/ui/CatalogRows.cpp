@@ -35,6 +35,7 @@ using InstalledIndex = QHash<QString, const AddonRow *>;
 
 struct InstalledAddons {
     InstalledIndex tracked;
+    InstalledIndex alloder;
     InstalledIndex manual;
 };
 
@@ -45,6 +46,11 @@ struct InstalledAddons {
         if (have.installed.managed || have.ambiguous) {
             const auto key = AddonMatch::normalizeName(have.name());
             index.tracked.insert(key, index.tracked.contains(key) ? nullptr : &have);
+            const auto &ref = have.installed.sourceRef;
+            if (have.installed.managed && ref.type == SourceType::Alloder && !ref.addonId.isEmpty()) {
+                const bool unique = !have.ambiguous && !index.alloder.contains(ref.addonId);
+                index.alloder.insert(ref.addonId, unique ? &have : nullptr);
+            }
             continue;
         }
         // Only unique manual installations with a version and author can
@@ -83,6 +89,47 @@ void matchTracked(const InstalledIndex &index, const QString &name, const AddonR
     match = *tracked;
 }
 
+// A localized title need not resemble the manifest name. Use only a
+// unique tracked ID, never pick one component from a multi-folder bundle.
+[[nodiscard]] const AddonRow *matchAlloder(const InstalledIndex &index, const Offers &offers)
+{
+    const AddonRow *match = nullptr;
+    for (const auto &info : offers) {
+        if (info.sourceRef.type != SourceType::Alloder)
+            continue;
+        const auto found = index.constFind(info.sourceRef.addonId);
+        if (found == index.cend())
+            continue;
+        if (!*found || match)
+            return nullptr;
+        match = *found;
+    }
+    return match;
+}
+
+CatalogOffer catalogOffer(const AddonInfo &info)
+{
+    CatalogOffer offer{
+        .ref = info.sourceRef,
+        .version = info.latestVersion,
+        .prerelease = info.prerelease,
+        .versionOrigin = info.versionOrigin,
+        .revision = info.alloderRevision,
+    };
+    if (info.sourceRef.type == SourceType::Alloder) {
+        offer.alloder = AlloderNotice{
+            .title = info.name,
+            .author = info.author,
+            .license = info.license,
+            .addonId = info.sourceRef.addonId,
+            .revision = info.alloderRevision,
+            .version = info.latestVersion,
+            .licenseState = info.licenseState,
+        };
+    }
+    return offer;
+}
+
 void bindInstalledSource(AddonRow &row, const AddonRow &have)
 {
     if (!have.missing) {
@@ -119,14 +166,15 @@ QList<AddonRow> buildCatalogRows(const std::vector<AddonInfo> &offers, const QLi
         row.operation.phase = RowPhase::NotInstalled;
         const AddonRow *installedRow = nullptr;
         for (const auto &info : group.sources) {
-            row.sources.add({.ref = info.sourceRef, .version = info.latestVersion, .prerelease = info.prerelease,
-                             .versionOrigin = info.versionOrigin,});
+            row.sources.add(catalogOffer(info));
             if (metadata.description.isEmpty())
                 metadata.description = info.description;
             matchTracked(index.tracked, info.name, installedRow, row.ambiguous);
         }
         if (!installedRow)
             installedRow = matchManualInstall(index.manual, row.sources.active(), authors);
+        if (!installedRow && !row.ambiguous)
+            installedRow = matchAlloder(index.alloder, group.sources);
         if (row.ambiguous || (installedRow && installedRow->ambiguous))
             row.ambiguous = true;
         else if (installedRow)

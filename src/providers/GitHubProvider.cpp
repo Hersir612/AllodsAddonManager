@@ -98,6 +98,7 @@ bool GitHubProvider::validAuthor(const QString &name)
 namespace {
 [[nodiscard]] QString repositories(const QString &owner) { return u"users/%1/repos"_s.arg(owner); }
 [[nodiscard]] QString releases(const SourceRef &ref) { return u"repos/%1/releases"_s.arg(ref.displayId()); }
+[[nodiscard]] QString tags(const SourceRef &ref) { return u"repos/%1/tags"_s.arg(ref.displayId()); }
 
 [[nodiscard]] std::optional<ReleaseInfo> selectRelease(const QJsonArray &items)
 {
@@ -190,10 +191,10 @@ namespace {
 
 QCoro::Task<Result<ReleaseInfo>> GitHubProvider::fetchLatest(SourceRef ref, std::stop_token token)
 {
-    return fetchLatestSince(std::move(ref), std::move(token), CheckStart::min());
+    return fetchLatestSince(std::move(ref), std::move(token), std::nullopt);
 }
 
-QCoro::Task<Result<ReleaseInfo>> GitHubProvider::fetchLatestSince(SourceRef ref, std::stop_token token, CheckStart since)
+QCoro::Task<Result<ReleaseInfo>> GitHubProvider::fetchLatestSince(SourceRef ref, std::stop_token token, std::optional<CheckStart> since)
 {
     if (!isGitHubName(ref.owner) || !isGitHubName(ref.repo))
         co_return std::unexpected(Error::parse(u"Invalid GitHub owner/repo"_s));
@@ -201,20 +202,38 @@ QCoro::Task<Result<ReleaseInfo>> GitHubProvider::fetchLatestSince(SourceRef ref,
     const auto items = co_await list(releases(ref), Purpose::Direct, operation, since);
     if (!items)
         co_return std::unexpected(items.error());
-    if (items->isEmpty())
-        co_return co_await fetchLatestFromTags(ref, operation);
-    if (const auto rel = selectRelease(*items))
+    // Only successful checks count. A missing archive or failed tag
+    // fallback must be retried on the next click. Keep the original time.
+    const auto confirm = [this, since, &operation](const QString &path) {
+        if (!since)
+            return;
+        const auto stamp = m_lastSaved.find(path.toLower());
+        if (stamp != m_lastSaved.end() && stamp->account == operation.account)
+            stamp->manual = true;
+    };
+    if (items->isEmpty()) {
+        auto fallback = co_await fetchLatestFromTags(ref, operation, since);
+        if (fallback) {
+            confirm(releases(ref));
+            confirm(tags(ref));
+        }
+        co_return fallback;
+    }
+    if (const auto rel = selectRelease(*items)) {
+        confirm(releases(ref));
         co_return *rel;
+    }
     co_return std::unexpected(Error::notFound(QCoreApplication::translate("GitHubProvider", "No ZIP or PAK release for %1").arg(ref.displayId())));
 }
 
-QCoro::Task<Result<ReleaseInfo>> GitHubProvider::fetchLatestFromTags(SourceRef ref, Operation operation)
+QCoro::Task<Result<ReleaseInfo>> GitHubProvider::fetchLatestFromTags(SourceRef ref, Operation operation,
+                                                                    std::optional<CheckStart> since)
 {
-    const auto doc = co_await request(u"repos/%1/tags?per_page=1"_s.arg(ref.displayId()), Purpose::Direct, operation);
-    if (!doc)
-        co_return std::unexpected(doc.error());
-    const auto arr = doc->array();
-    if (!doc->isArray() || arr.size() > 1)
+    const auto entries = co_await list(tags(ref), Purpose::LatestTag, std::move(operation), since);
+    if (!entries)
+        co_return std::unexpected(entries.error());
+    const auto &arr = *entries;
+    if (arr.size() > 1)
         co_return std::unexpected(Error::parse(QCoreApplication::translate("GitHubProvider", "Invalid GitHub response")));
     if (arr.isEmpty())
         co_return std::unexpected(Error::notFound(u"no releases or tags"_s));

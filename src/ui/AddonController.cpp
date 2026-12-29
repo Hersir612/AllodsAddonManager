@@ -30,6 +30,16 @@
 
 namespace aam {
 
+QCoro::Task<Result<AlloderTerms>> AddonController::alloderTerms(std::stop_token token)
+{
+    const BusyScope guard(&m_busy);
+    std::stop_source operation;
+    const auto requestStop = [&operation] { operation.request_stop(); };
+    const std::stop_callback onClose(token, requestStop);
+    const std::stop_callback onShutdown(m_busy.token(), requestStop);
+    co_return co_await AlloderTerms::fetch(&m_http, operation.get_token());
+}
+
 bool AddonController::hasActiveOperations() const noexcept
 {
     return m_busy.isBusy() || m_updater->isBusy();
@@ -37,7 +47,7 @@ bool AddonController::hasActiveOperations() const noexcept
 
 void AddonController::stopForShutdown()
 {
-    m_checkAfterScan = false;
+    m_checksAfterScan.clear();
     m_busy.shutdown();
     m_catalog->cancel();
     m_updater->stopForShutdown();
@@ -84,7 +94,7 @@ void AddonController::selectInitialCandidate()
 
 void AddonController::cancel()
 {
-    m_checkAfterScan = false;
+    m_checksAfterScan.clear();
     m_busy.cancel();
     m_catalog->cancel();         // a catalog search shows as busy too
     emit status(tr("Cancelling…"));
@@ -133,6 +143,9 @@ AddonController::AddonController(QObject *parent)
     m_install = std::make_unique<InstallCoordinator>(
         m_http, m_db, m_registry, &m_installed, &m_busy, [this] { return m_addonsRoot; },
         [this] { return AddonEncoding::resolve(m_encodingMode, m_detected); });
+    connect(this, &AddonController::manualCheckReady, m_install.get(), [this](std::optional<QString> name) {
+        m_install->checkForUpdates(m_busy.token(), InstallCoordinator::Check::Manual, std::move(name));
+    });
     connect(m_install.get(), &InstallCoordinator::status, this, &AddonController::status);
     connect(m_install.get(), &InstallCoordinator::progressStatus, this, &AddonController::progressStatus);
     connect(m_install.get(), &InstallCoordinator::recoveryRequired, this, &AddonController::recoveryRequired);
@@ -175,16 +188,28 @@ Result<void> AddonController::validatePreferences(
     return {};
 }
 
-Result<void> AddonController::savePreferences(const CatalogSettings &config, EncodingMode mode,
+Result<void> AddonController::savePreferences(const CatalogSettings &config, const ClientEdit &client,
                                               CatalogSettings::InvalidAuthors policy)
 {
     auto values = config.settings(m_db, policy);
     if (!values)
         return std::unexpected(values.error());
-    values->append(AddonEncoding::settings(mode, m_detected));
-    if (const auto saved = m_db.setSettings(*values); !saved)
-        return saved;
-    m_encodingMode = mode;
+    if (m_busy.mutating())
+        return std::unexpected(Error::io(tr("Wait for the file operation to finish.")));
+    Database::ProfileEdit edit{.root = client.root, .name = client.name,
+                               .values = AddonEncoding::settings(client.encoding, m_detected),};
+    edit.values.append({SettingsKeys::kBackupRoot, client.backupRoot});
+    const auto previousId = profileId();
+    const auto context = ProfileService::savePreferences(m_db, std::move(*values), edit);
+    if (!context)
+        return std::unexpected(context.error());
+    if (context->id != previousId || context->root != m_addonsRoot) {
+        activateClient(*context);
+    } else {
+        m_encodingMode = client.encoding;
+        if (client.name)
+            emit profilesChanged();
+    }
     const auto previous = m_registry.github().authors();
     config.apply(m_registry);
     if (previous != m_registry.github().authors())
@@ -233,6 +258,8 @@ void AddonController::switchToMirrors(const QStringList &confirmed)
 }
 
 // --- Backup / cloud: thin facade over BackupCoordinator ----------------------
+QString AddonController::configuredBackupRoot() const { return m_db.setting(SettingsKeys::kBackupRoot); }
+
 QString AddonController::backupRoot() const { return m_backup->backupRoot(); }
 void AddonController::setBackupRoot(const QString &path) { m_backup->setBackupRoot(path); }
 RemoteConfig AddonController::remoteConfig() const { return m_backup->remoteConfig(); }
@@ -256,21 +283,26 @@ Result<void> AddonController::selectProfile(const QString &path, ProfileSelectio
     const auto context = ProfileService::select(m_db, path, selection);
     if (!context)
         return std::unexpected(context.error());
+    activateClient(*context);
+    return {};
+}
+
+void AddonController::activateClient(const ProfileService::Context &context)
+{
     m_busy.cancel();
-    m_checkAfterScan = false;
+    m_checksAfterScan.clear();
     m_pendingCatalogInstall.reset();
     m_install->resetProfile();
     m_backup->clearPreview();
-    m_addonsRoot = context->root;
-    m_encodingMode = context->encoding == TextEncoding::Utf8 ? EncodingMode::Utf8 : EncodingMode::Cp1251;
-    if (context->automatic)
+    m_addonsRoot = context.root;
+    m_encodingMode = context.encoding == TextEncoding::Utf8 ? EncodingMode::Utf8 : EncodingMode::Cp1251;
+    if (context.automatic)
         m_encodingMode = EncodingMode::Automatic;
     m_installed.setRows({});
     m_catalog->resetProfile();
     emit profilesChanged();
     emit profileActivated();
     rescan();
-    return {};
 }
 
 Result<void> AddonController::renameProfile(qint64 id, const QString &name)
@@ -340,7 +372,7 @@ void AddonController::bindSource(const QString &name, const QString &input)
         return;
     }
     rescan();
-    checkForUpdates();
+    checkForUpdates(std::move(addon.name));
 }
 
 void AddonController::installChoice(const InstallChoice &choice, const QString &rowName)
@@ -361,6 +393,7 @@ void AddonController::rescan()
     const auto generation = ++m_scanGeneration;
     m_scanning = rootReady();
     if (!m_scanning) {
+        m_checksAfterScan.clear();
         m_installed.setRows({});
         if (m_catalog->hasOffers())
             m_catalog->syncInstalled();
@@ -376,8 +409,12 @@ void AddonController::rescan()
             m_installed.setRows(buildInstalledRows(scanned, m_db.all(), m_installed.rows()));
             if (m_catalog->hasOffers())
                 m_catalog->syncInstalled();
-            if (std::exchange(m_checkAfterScan, false))
-                m_install->checkForUpdates(m_busy.token());
+            const auto token = m_busy.token();
+            for (auto &name : std::exchange(m_checksAfterScan, {})) {
+                if (token.stop_requested())
+                    break;
+                emit manualCheckReady(std::move(name));
+            }
         }
         m_busy.end();
         if (current && m_pendingCatalogInstall) {
@@ -399,13 +436,19 @@ void AddonController::checkOnStartup()
     m_install->checkForUpdates(m_busy.token(), InstallCoordinator::Check::Background);
 }
 
-void AddonController::checkForUpdates()
+void AddonController::checkForUpdates(std::optional<QString> name)
 {
-    emit updateCheckStarted();
-    if (m_scanning)
-        m_checkAfterScan = true;
-    else
-        m_install->checkForUpdates(m_busy.token());
+    // Only a full check supersedes the pending startup check.
+    if (!name)
+        emit updateCheckStarted();
+    if (m_scanning) {
+        if (!name)
+            m_checksAfterScan.clear();
+        if (m_checksAfterScan.isEmpty() || (m_checksAfterScan.first() && !m_checksAfterScan.contains(name)))
+            m_checksAfterScan.append(std::move(name));
+        return;
+    }
+    emit manualCheckReady(std::move(name));
 }
 void AddonController::updateAll() { m_install->updateAll(m_busy.token()); }
 void AddonController::updateSelected(const QStringList &names) { m_install->updateSelected(names, m_busy.token()); }

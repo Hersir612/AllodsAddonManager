@@ -11,6 +11,7 @@
 #include <QSet>
 
 #include <chrono>
+#include <optional>
 
 namespace aam {
 
@@ -34,11 +35,11 @@ public:
     [[nodiscard]] QCoro::Task<Result<Offers>> search(QString query, std::stop_token token = {}) override;
     [[nodiscard]] HttpRequest buildDownload(const SourceRef &ref, const AssetInfo &asset) const override;
 
-    // A manual check may share an API result obtained during that check
-    // (discovery, another addon in a bundle), but not an older cache entry.
+    // The first manual check bypasses discovery's hour-long cache. Rapid
+    // repeats can reuse a successful manual result for the same account.
     using CheckStart = std::chrono::steady_clock::time_point;
     [[nodiscard]] QCoro::Task<Result<ReleaseInfo>> fetchLatestSince(SourceRef ref, std::stop_token token,
-                                                                    CheckStart since);
+                                                                    std::optional<CheckStart> since);
 
     void configure(QStringList authors, QString cacheDir);
     [[nodiscard]] const QStringList &authors() const { return m_authors; }
@@ -55,7 +56,7 @@ private:
     // The global gate also covers checks and searches that overlap a probe batch.
     static constexpr int kConcurrency = 4;
     static constexpr int kSearchCount = 20; // one small page per interactive query
-    enum class Purpose { Discovery, Direct, Search };
+    enum class Purpose { Discovery, Direct, LatestTag, Search };
     struct CachedList {
         QJsonArray items;
         VersionOrigin origin = VersionOrigin::Current;
@@ -69,20 +70,29 @@ private:
     // requests, subsequent pages, release probes and tag fallback.
     struct Operation {
         QByteArray credential;
+        QByteArray account;
         std::stop_token token;
+    };
+    struct ListingStamp {
+        CheckStart savedAt;
+        QByteArray account;
+        QString recordId;
+        bool manual = false;
     };
     [[nodiscard]] Operation start(std::stop_token token) const;
     [[nodiscard]] QCoro::Task<CatalogResult> probe(Offers projects, Operation operation);
     [[nodiscard]] static Result<QJsonDocument> parseResponse(const HttpResponse &res, Budget &budget);
     [[nodiscard]] QCoro::Task<Result<QJsonArray>> list(QString path, Purpose purpose, Operation operation,
-                                                        CheckStart since = CheckStart::min());
+                                                        std::optional<CheckStart> since = std::nullopt);
+    [[nodiscard]] QCoro::Task<Result<QJsonArray>> fetchPages(QString path, Purpose purpose, Operation operation);
     [[nodiscard]] QCoro::Task<Result<QJsonDocument>> request(QString path, Purpose purpose, Operation operation);
-    [[nodiscard]] QCoro::Task<Result<ReleaseInfo>> fetchLatestFromTags(SourceRef ref, Operation operation);
+    [[nodiscard]] QCoro::Task<Result<ReleaseInfo>> fetchLatestFromTags(SourceRef ref, Operation operation,
+                                                                       std::optional<CheckStart> since);
     [[nodiscard]] QCoro::Task<void> waitForChange(std::stop_token token);
     static void applyAuth(HttpRequest &req, const QByteArray &credential);
     [[nodiscard]] QString cacheFile(const QString &path) const;
-    [[nodiscard]] std::optional<CachedList> cached(const QString &path) const;
-    [[nodiscard]] Result<void> save(const QString &path, const QJsonArray &data);
+    [[nodiscard]] std::optional<CachedList> cached(const QString &path, const ListingStamp *expected = nullptr) const;
+    [[nodiscard]] Result<void> save(const QString &path, const QJsonArray &data, ListingStamp stamp);
 
     IHttpClient &m_http;
     TokenStore &m_tokens;
@@ -90,7 +100,7 @@ private:
     QString m_cacheDir;
     QHash<QString, QJsonDocument> m_memory;
     QSet<QString> m_pending;
-    QHash<QString, CheckStart> m_lastSaved;
+    QHash<QString, ListingStamp> m_lastSaved;
     GitHubRequests m_requests;
     int m_active = 0;
     QHash<QByteArray, Budget> m_budgets;

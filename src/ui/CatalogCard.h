@@ -11,6 +11,7 @@ class QTabWidget;
 
 namespace aam {
 struct AddonRow;
+struct AlloderNotice;
 class DescriptionBrowser;
 
 class CatalogCard : public QWidget {
@@ -18,7 +19,8 @@ class CatalogCard : public QWidget {
 public:
     explicit CatalogCard(QWidget *parent);
     void showRow(const AddonRow *row, bool branchPicker = false);
-    void showDetails(const QString &name, const QStringList &paths, const QString &versionsHtml);
+    void showDetails(const QString &name, const QStringList &paths, const QString &versionsHtml,
+                     const AlloderNotice &notice);
 
 signals:
     void actionRequested();
@@ -29,6 +31,9 @@ private:
     void showGallery(const QStringList &paths, int index);
     QTabWidget *m_detailTabs;
     DescriptionBrowser *m_history;
+    DescriptionBrowser *m_license;
+    QLabel *m_licenseLabel;
+    void showLicense(const AlloderNotice &notice);
     DescriptionBrowser *m_browseDetail;
     QPushButton *m_catalogAction;
     QPushButton *m_branch;
@@ -36,5 +41,6 @@ private:
     QScrollArea *m_browseShots;
     QHBoxLayout *m_shotsLayout;
     QString m_selectedBrowseName;
+    QString m_selectedAlloderId;
 };
 } // namespace aam

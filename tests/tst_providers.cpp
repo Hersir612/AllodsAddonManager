@@ -40,6 +40,9 @@ private slots:
     void githubDiscoveryAndDiskCache();
     void githubReserveAndCancel();
     void githubConcurrentChecksShareRequests();
+    void githubRepeatedManualChecks();
+    void githubSharedCachePreservesManualIdentity();
+    void githubManualCheckRetriesErrors();
     void githubInvalidCache_data();
     void githubInvalidCache();
     void githubInvalidRemaining();
@@ -59,6 +62,8 @@ private slots:
     void gitlabBrowsePaginatesAndLimitsConcurrentProbes();
     void gitlabBrowseBoundsListing_data();
     void gitlabBrowseBoundsListing();
+    void gitlabProjectListWarnings();
+    void gitlabProjectProbeWarnings();
     void gitlabBrowseStopsProbingWhenCancelled();
     void alloderFetchLatest();
     void alloderSearchFiltersClientSide();
@@ -120,6 +125,14 @@ void TstProviders::githubTagsFallback()
     QCOMPARE(rel->version, QStringLiteral("v9.9"));
     QCOMPARE(rel->assets.size(), 1);
     QVERIFY(rel->assets.at(0).url.toString().contains(QStringLiteral("archive/refs/tags/v9.9.zip")));
+
+    // Installing from a direct link must still resolve the current tag.
+    http.rules.clear();
+    http.on(u"/tags"_s, 200, R"([{"name":"v10"}])");
+    const auto next = QCoro::waitFor(p.fetchLatest(*ref));
+    QVERIFY(next);
+    QCOMPARE(next->version, u"v10"_s);
+    QCOMPARE(http.requested.size(), 3);
 }
 
 void TstProviders::gitlabReleasePicksUtf8()
@@ -165,12 +178,12 @@ void TstProviders::gitlabBrowseFiltersNonAddons()
 {
     FakeHttpClient http;
     TokenStore tokens(TokenStore::Backing::Memory);
-    http.on(u"users/ltr/projects"_s, 200, R"([
-        {"id":101,"name":"ModernUI","path_with_namespace":"ltr/ModernUI",
+    http.on(u"users/team/projects"_s, 200, R"([
+        {"id":101,"name":"ModernUI","path_with_namespace":"team/ModernUI",
          "description":"UI overhaul","default_branch":"main","topics":[]},
-        {"id":202,"name":"lyxdiff","path_with_namespace":"ltr/lyxdiff",
+        {"id":202,"name":"lyxdiff","path_with_namespace":"team/lyxdiff",
          "description":"LyX diff tool","default_branch":"main","topics":["cpp"]},
-        {"id":303,"name":"WeirdLayout","path_with_namespace":"ltr/WeirdLayout",
+        {"id":303,"name":"WeirdLayout","path_with_namespace":"team/WeirdLayout",
          "description":"tagged addon","default_branch":"main","topics":["allods-addon"]}])");
     // Addon repo: manifest lives in a subfolder (as ModernUI's does).
     http.on(u"projects/101/repository/tree"_s, 200,
@@ -190,7 +203,7 @@ void TstProviders::gitlabBrowseFiltersNonAddons()
     http.on(u"projects/303/releases/permalink/latest"_s, 200, R"({"tag_name":"v2.0"})");
 
     GitLabProvider p(http, tokens);
-    p.setBrowseSource(QStringLiteral("gitlab.example"), QStringLiteral("ltr"));
+    p.setBrowseSource(QStringLiteral("gitlab.example"), QStringLiteral("team"));
     const auto r = QCoro::waitFor(p.search(QString()));
     QVERIFY(r.has_value());
     QCOMPARE(int(r->size()), 2); // ModernUI (manifest) + WeirdLayout (topic); lyxdiff dropped
@@ -307,7 +320,7 @@ private:
 QJsonObject taggedProject(int id)
 {
     const QString name = u"Addon%1"_s.arg(id);
-    return {{u"id"_s, id}, {u"name"_s, name}, {u"path_with_namespace"_s, u"ltr/"_s + name},
+    return {{u"id"_s, id}, {u"name"_s, name}, {u"path_with_namespace"_s, u"team/"_s + name},
             {u"topics"_s, QJsonArray{u"allods-addon"_s}},};
 }
 
@@ -438,6 +451,106 @@ void TstProviders::githubConcurrentChecksShareRequests()
     QVERIFY(drainChecks(manual));
     QVERIFY(QCoro::waitFor(gh.fetchLatestSince(refs.first(), {}, since)));
     QCOMPARE(http.requested.size(), 7);
+}
+
+void TstProviders::githubRepeatedManualChecks()
+{
+    FakeHttpClient http;
+    TokenStore tokens(TokenStore::Backing::Memory);
+    GitHubProvider gh(http, tokens);
+    http.on(u"/TagsOnly/releases?"_s, 200, "[]");
+    http.on(u"/TagsOnly/tags?"_s, 200, R"([{"name":"v1"}])");
+    http.on(u"/releases?"_s, 200, packageRelease());
+    QList<SourceRef> refs;
+    for (int i = 0; i < 12; ++i) {
+        const auto ref = gh.parseRef(u"Author/Repo%1"_s.arg(i));
+        QVERIFY(ref);
+        refs.push_back(*ref);
+    }
+    const auto tagRef = gh.parseRef(u"Author/TagsOnly"_s);
+    QVERIFY(tagRef);
+
+    // Five separate button clicks, with one shared time point per batch.
+    const auto start = std::chrono::steady_clock::now();
+    for (int round = 0; round < 5; ++round) {
+        const auto since = start + std::chrono::seconds(10 * round);
+        for (const auto &ref : std::as_const(refs))
+            QVERIFY(QCoro::waitFor(gh.fetchLatestSince(ref, {}, since)));
+        QCOMPARE(http.requested.filter(u"/repos/Author/Repo"_s).size(), 12);
+        const auto tag = QCoro::waitFor(gh.fetchLatestSince(*tagRef, {}, since));
+        QVERIFY(tag);
+        QCOMPARE(tag->version, u"v1"_s);
+        QCOMPARE(http.requested.size(), 14);
+    }
+    // Reusing a response must not extend the window.
+    http.rules.clear();
+    http.on(u"/releases?"_s, 200, R"([{"tag_name":"v2","assets":[{"name":"x.zip","browser_download_url":"https://x/x.zip"}]}])");
+    const auto later = start + std::chrono::seconds(61);
+    for (const auto &ref : {refs.first(), *tagRef}) {
+        const auto release = QCoro::waitFor(gh.fetchLatestSince(ref, {}, later));
+        QVERIFY(release);
+        QCOMPARE(release->version, u"v2"_s);
+    }
+    QCOMPARE(http.requested.size(), 16);
+}
+
+void TstProviders::githubSharedCachePreservesManualIdentity()
+{
+    const QTemporaryDir cache;
+    QVERIFY(cache.isValid());
+    FakeHttpClient httpA;
+    FakeHttpClient httpB;
+    TokenStore a(TokenStore::Backing::Memory);
+    TokenStore b(TokenStore::Backing::Memory);
+    QVERIFY(a.setToken(u"github.com"_s, u"account-a"_s));
+    QVERIFY(b.setToken(u"github.com"_s, u"account-b"_s));
+    GitHubProvider first(httpA, a);
+    GitHubProvider second(httpB, b);
+    first.configure({}, cache.path());
+    second.configure({}, cache.path());
+    httpA.on(u"/releases?"_s, 200, packageRelease());
+    httpB.on(u"/releases?"_s, 200, packageRelease().replace("v1", "v2"));
+    const auto ref = first.parseRef(u"Author/Repo"_s);
+    QVERIFY(ref);
+    const auto latest = [&ref](GitHubProvider &provider) {
+        return QCoro::waitFor(provider.fetchLatestSince(*ref, {}, std::chrono::steady_clock::now()));
+    };
+    const auto initial = latest(first);
+    QVERIFY(initial);
+    QCOMPARE(initial->version, u"v1"_s);
+    const auto other = latest(second);
+    QVERIFY(other);
+    QCOMPARE(other->version, u"v2"_s);
+    const auto again = latest(first);
+    QVERIFY(again);
+    QCOMPARE(again->version, u"v1"_s);
+    QVERIFY(latest(first));
+    QCOMPARE(httpA.requested.size(), 2);
+    QCOMPARE(httpB.requested.size(), 1);
+}
+
+void TstProviders::githubManualCheckRetriesErrors()
+{
+    FakeHttpClient http;
+    TokenStore tokens(TokenStore::Backing::Memory);
+    GitHubProvider gh(http, tokens);
+    const auto ref = gh.parseRef(u"Author/Repo"_s);
+    QVERIFY(ref);
+    http.on(u"/releases?"_s, 500, "{}");
+    const auto check = [&] { return QCoro::waitFor(gh.fetchLatestSince(*ref, {}, std::chrono::steady_clock::now())); };
+    QVERIFY(!check());
+    http.rules.clear();
+    http.on(u"/releases?"_s, 200, R"([{"tag_name":"v1","assets":[]}])");
+    QVERIFY(!check());
+    http.rules.clear();
+    http.on(u"/releases?"_s, 200, "[]");
+    http.on(u"/tags?"_s, 200, "[]");
+    QVERIFY(!check());
+    http.rules.clear();
+    http.on(u"/releases?"_s, 200, packageRelease());
+    QVERIFY(check());
+    QVERIFY(check());
+    QCOMPARE(http.requested.size(), 5);
 }
 
 void TstProviders::githubReserveAndCancel()
@@ -727,14 +840,14 @@ void TstProviders::gitlabBrowsePaginatesAndLimitsConcurrentProbes()
     QJsonArray first;
     for (int id = 1; id <= 6; ++id)
         first.append(taggedProject(id));
-    http.on(u"groups/ltr/projects?per_page=100&order_by=name&sort=asc&page=1"_s, 200,
+    http.on(u"groups/team/projects?per_page=100&order_by=name&sort=asc&page=1"_s, 200,
             QJsonDocument(first).toJson(), {{.name = "x-next-page", .value = "2"}});
-    http.on(u"groups/ltr/projects?per_page=100&order_by=name&sort=asc&page=2"_s, 200,
+    http.on(u"groups/team/projects?per_page=100&order_by=name&sort=asc&page=2"_s, 200,
             QJsonDocument(QJsonArray{taggedProject(7)}).toJson());
     http.on(u"/releases/permalink/latest"_s, 200, R"({"tag_name":"v2.0"})");
 
     GitLabProvider provider(http, tokens);
-    provider.setBrowseSource(u"gitlab.example"_s, u"ltr"_s);
+    provider.setBrowseSource(u"gitlab.example"_s, u"team"_s);
     const auto found = QCoro::waitFor(provider.search(u"Addon"_s));
     QVERIFY(found.has_value());
     QCOMPARE(found->size(), 7);
@@ -762,17 +875,73 @@ void TstProviders::gitlabBrowseBoundsListing()
     QJsonArray page;
     for (int i = 0; i < projectsPerReply; ++i)
         page.append(QJsonObject()); // no valid project IDs, so only listing requests are sent
-    http.on(u"users/ltr/projects"_s, 200, QJsonDocument(page).toJson());
+    http.on(u"users/team/projects"_s, 200, QJsonDocument(page).toJson());
     http.duringGet = [&] {
         if (http.requested.size() > expectedRequests)
             stop.request_stop(); // fail quickly if the client keeps paging
     };
     GitLabProvider provider(http, tokens);
-    provider.setBrowseSource(u"gitlab.example"_s, u"ltr"_s);
-    const auto found = QCoro::waitFor(provider.search({}, stop.get_token()));
-    QVERIFY(found.has_value());
-    QVERIFY(found->empty());
+    provider.setBrowseSource(u"gitlab.example"_s, u"team"_s);
+    const auto found = QCoro::waitFor(provider.searchCatalog({}, stop.get_token()));
+    QVERIFY(found.offers.empty());
+    QCOMPARE(found.warnings.isEmpty(), projectsPerReply == 100);
     QCOMPARE(http.requested.size(), expectedRequests);
+}
+
+void TstProviders::gitlabProjectListWarnings()
+{
+    FakeHttpClient http;
+    TokenStore tokens(TokenStore::Backing::Memory);
+    GitLabProvider provider(http, tokens);
+    provider.setBrowseSource(u"gitlab.example"_s, u"team"_s);
+    const auto listing = u"users/team/projects"_s;
+    for (const auto &[status, kind] : {std::pair{429, Error::Kind::RateLimited},
+                                       std::pair{503, Error::Kind::Http}, std::pair{200, Error::Kind::Parse},}) {
+        http.rules.clear();
+        http.on(listing, status, "{");
+        const auto result = QCoro::waitFor(provider.search({}));
+        QVERIFY(!result);
+        QCOMPARE(result.error().kind, kind);
+    }
+    http.rules.clear();
+    http.on(u"&page=2"_s, 503, "{}");
+    http.on(listing, 200, QJsonDocument(QJsonArray{taggedProject(1)}).toJson(),
+            {{.name = "X-Next-Page", .value = "2"}});
+    http.on(u"/releases/permalink/latest"_s, 200, R"({"tag_name":"v1"})");
+    const auto partial = QCoro::waitFor(provider.searchCatalog({}, {}));
+    QCOMPARE(partial.offers.size(), 1U);
+    QCOMPARE(partial.warnings.size(), 1);
+    QCOMPARE(partial.warnings.first().httpStatus, 503);
+    http.failOn(listing);
+    const auto failed = QCoro::waitFor(provider.search({}));
+    QVERIFY(!failed);
+    QCOMPARE(failed.error().kind, Error::Kind::Network);
+}
+
+void TstProviders::gitlabProjectProbeWarnings()
+{
+    FakeHttpClient http;
+    TokenStore tokens(TokenStore::Backing::Memory);
+    GitLabProvider provider(http, tokens);
+    provider.setBrowseSource(u"gitlab.example"_s, u"team"_s);
+    http.on(u"users/team/projects"_s, 200, R"([
+        {"id":1,"name":"Tree","path_with_namespace":"team/Tree","default_branch":"main"},
+        {"id":2,"name":"Release","path_with_namespace":"team/Release","topics":["allods-addon"]},
+        {"id":3,"name":"Good","path_with_namespace":"team/Good","topics":["allods-addon"]},
+        {"id":4,"name":"Empty","path_with_namespace":"team/Empty","default_branch":"main"},
+        {"id":5,"name":"Bad","path_with_namespace":"team/Bad","default_branch":"main"}])");
+    http.on(u"projects/1/repository/tree"_s, 503, "{}");
+    http.on(u"projects/2/releases/"_s, 429, "{}");
+    http.on(u"projects/3/releases/"_s, 200, R"({"tag_name":"v1"})");
+    http.on(u"projects/4/repository/tree"_s, 404, "{}");
+    http.on(u"projects/5/repository/tree"_s, 200, "<html>");
+    const auto result = QCoro::waitFor(provider.searchCatalog({}, {}));
+    QCOMPARE(result.offers.size(), 1U);
+    QCOMPARE(result.offers.front().name, u"Good"_s);
+    QCOMPARE(result.warnings.size(), 3);
+    QCOMPARE(result.warnings.at(0).httpStatus, 503);
+    QCOMPARE(result.warnings.at(1).kind, Error::Kind::RateLimited);
+    QCOMPARE(result.warnings.at(2).kind, Error::Kind::Parse);
 }
 
 void TstProviders::gitlabBrowseStopsProbingWhenCancelled()
@@ -780,7 +949,7 @@ void TstProviders::gitlabBrowseStopsProbingWhenCancelled()
     FakeHttpClient http;
     TokenStore tokens(TokenStore::Backing::Memory);
     std::stop_source stop;
-    http.on(u"users/ltr/projects"_s, 200,
+    http.on(u"users/team/projects"_s, 200,
             QJsonDocument(QJsonArray{taggedProject(1), taggedProject(2)}).toJson(),
             {{.name = "X-Next-Page", .value = "2"}});
     http.duringGet = [&http, &stop] {
@@ -788,7 +957,7 @@ void TstProviders::gitlabBrowseStopsProbingWhenCancelled()
             stop.request_stop();
     };
     GitLabProvider provider(http, tokens);
-    provider.setBrowseSource(u"gitlab.example"_s, u"ltr"_s);
+    provider.setBrowseSource(u"gitlab.example"_s, u"team"_s);
     const auto found = QCoro::waitFor(provider.search({}, stop.get_token()));
     QVERIFY(!found);
     QCOMPARE(found.error().kind, Error::Kind::Cancelled);
@@ -801,7 +970,7 @@ void TstProviders::alloderFetchLatest()
     TokenStore tokens(TokenStore::Backing::Memory);
     http.on(u"/addons/1"_s, 200,
             R"({"version":"3.0.5","updatedAt":"2026-06-04T01:01:11.852Z",
-                "file":{"url":"https://gateway.alloder.ru/upload/addons/1/Universe_Meter_9_x.pak"},
+                "file":{"name":"Universe_Meter_9_x.pak","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
                 "addon_files":{"data":[{"publishedAt":"2025-12-27T15:00:08.322Z","description":"chg"}]}})");
     AlloderProvider p(http);
 
@@ -995,13 +1164,13 @@ void TstProviders::gitlabBrowseProbesBranchWithSlash()
     // ("release%2F1.0") was itself taken for place marker %2 by the next .arg().
     FakeHttpClient http;
     TokenStore tokens(TokenStore::Backing::Memory);
-    http.on(u"users/ltr/projects"_s, 200, R"([
-        {"id":101,"name":"Slashy","path_with_namespace":"ltr/Slashy",
+    http.on(u"users/team/projects"_s, 200, R"([
+        {"id":101,"name":"Slashy","path_with_namespace":"team/Slashy",
          "description":"d","default_branch":"release/1.0","topics":[]}])");
     http.on(u"projects/101/repository/tree"_s, 200,
             R"([{"name":"AddonDesc.(UIAddon).xdb","type":"blob","path":"AddonDesc.(UIAddon).xdb"}])");
     GitLabProvider p(http, tokens);
-    p.setBrowseSource(QStringLiteral("gitlab.example"), QStringLiteral("ltr"));
+    p.setBrowseSource(QStringLiteral("gitlab.example"), QStringLiteral("team"));
 
     const auto found = QCoro::waitFor(p.search(QString()));
     QVERIFY(found.has_value());
@@ -1159,18 +1328,18 @@ void TstProviders::gitlabBrowseRejectsInvalidReleaseBody()
 {
     FakeHttpClient http;
     TokenStore tokens(TokenStore::Backing::Memory);
-    http.on(u"users/ltr/projects"_s, 200, R"([
-        {"id":101,"name":"Broken","path_with_namespace":"ltr/Broken",
+    http.on(u"users/team/projects"_s, 200, R"([
+        {"id":101,"name":"Broken","path_with_namespace":"team/Broken",
          "description":"d","default_branch":"main","topics":[]}])");
     http.on(u"projects/101/repository/tree"_s, 200,
             R"([{"name":"AddonDesc.(UIAddon).xdb","type":"blob","path":"AddonDesc.(UIAddon).xdb"}])");
     http.on(u"projects/101/releases/permalink/latest"_s, 200, "<html><body>sign in</body></html>");
     GitLabProvider p(http, tokens);
-    p.setBrowseSource(QStringLiteral("gitlab.example"), QStringLiteral("ltr"));
+    p.setBrowseSource(QStringLiteral("gitlab.example"), QStringLiteral("team"));
 
     const auto found = QCoro::waitFor(p.search(QString()));
-    QVERIFY(found.has_value());
-    QVERIFY(found->empty());
+    QVERIFY(!found);
+    QCOMPARE(found.error().kind, Error::Kind::Parse);
     bool probedRelease = false;
     for (const QUrl &url : http.requestedUrls)
         probedRelease = probedRelease || url.path().endsWith(u"/projects/101/releases/permalink/latest"_s);
@@ -1265,12 +1434,12 @@ void TstProviders::gitlabBrowseSkipsReleaselessProjectWithEmptyDefaultBranch()
 {
     FakeHttpClient http;
     TokenStore tokens(TokenStore::Backing::Memory);
-    http.on(u"users/ltr/projects"_s, 200, R"([
-        {"id":101,"name":"NoBranch","path_with_namespace":"ltr/NoBranch",
+    http.on(u"users/team/projects"_s, 200, R"([
+        {"id":101,"name":"NoBranch","path_with_namespace":"team/NoBranch",
          "description":"d","default_branch":"","topics":["allods-addon"]}])");
     http.on(u"projects/101/releases/permalink/latest"_s, 404, "{}");
     GitLabProvider p(http, tokens);
-    p.setBrowseSource(u"gitlab.example"_s, u"ltr"_s);
+    p.setBrowseSource(u"gitlab.example"_s, u"team"_s);
 
     const auto found = QCoro::waitFor(p.search(QString()));
     QVERIFY(found.has_value());

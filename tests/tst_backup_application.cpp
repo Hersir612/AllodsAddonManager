@@ -36,6 +36,43 @@ RemoteConfig cloud()
 class TstBackupApplication : public QObject {
     Q_OBJECT
 private slots:
+    void automaticCopiesKeepEveryVersion()
+    {
+        const QTemporaryDir tmp;
+        const auto root = tmp.filePath(u"Addons"_s);
+        const auto copy = tmp.filePath(u"restore/Addons"_s);
+        const std::vector<BackupService::Item> items{{.name = u"Alpha"_s, .version = {}, .source = {}}};
+        QStringList paths;
+        for (int i = 0; i < 4; ++i) {
+            QVERIFY(FsUtil::writeFileAtomic(root + u"/Alpha/file", QByteArray::number(i)));
+            const auto saved = QCoro::waitFor(BackupService::createAsync(root, items, tmp.path(), {}));
+            QVERIFY(saved);
+            const auto stamp = QFileInfo(saved->path).completeBaseName().right(15);
+            QVERIFY(QDateTime::fromString(stamp, u"yyyyMMdd-HHmmss"_s).isValid());
+            QVERIFY(!paths.contains(saved->path));
+            paths << saved->path;
+        }
+        for (int i = 0; i < 4; ++i) {
+            QVERIFY(BackupService::restore(paths.at(i), copy));
+            QCOMPARE(readFile(copy + u"/Alpha/file"), QByteArray::number(i));
+        }
+    }
+
+    void automaticCopyOfLongName()
+    {
+        const QTemporaryDir tmp;
+        const auto root = tmp.filePath(u"Addons"_s);
+        const QString name(216, u'A');
+        const std::vector<BackupService::Item> items{{.name = name, .version = {}, .source = {}}};
+        const auto path = root + u'/' + name + u"/file";
+        QVERIFY(FsUtil::writeFileAtomic(path, "old"));
+        const auto saved = QCoro::waitFor(BackupService::createAsync(root, items, tmp.path(), {}));
+        QVERIFY(saved);
+        QVERIFY(FsUtil::writeFileAtomic(path, "new"));
+        QVERIFY(BackupService::restore(saved->path, root));
+        QCOMPARE(readFile(path), "old");
+    }
+
     void selectionUsesFoldersAndRecordedProvenance()
     {
         const QTemporaryDir tmp;

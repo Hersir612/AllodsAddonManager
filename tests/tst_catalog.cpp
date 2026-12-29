@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/CatalogService.h"
+#include "core/HttpStatus.h"
 
 #include "core/TokenStore.h"
 #include "core/Database.h"
+#include "core/InstalledScanner.h"
+#include "core/FsUtil.h"
 #include "providers/Catalog.h"
 #include "providers/GitHubProvider.h"
+#include "providers/GitLabProvider.h"
 #include "ui/InstallCoordinator.h"
 #include "ui/InstalledRows.h"
 #include "providers/ProviderRegistry.h"
@@ -47,9 +51,10 @@ struct Fixture {
     Fixture()
     {
         // Longest URL first: rules match by substring, in insertion order.
-        http.on(QStringLiteral("img.test/one.png"), 200, "0123456789abcdef");
-        http.on(QStringLiteral("/addons/1"), 200,
-                R"({"picture":{"data":[{"url":"https://img.test/one.png"}]}})");
+        http.on(QStringLiteral("content.alloder.ru/one.png"), httpStatus::kOk, "0123456789abcdef");
+        http.on(
+            QStringLiteral("/addons/1"), httpStatus::kOk,
+            R"({"author":{"name":"Alice"},"license":"MIT","picture":{"data":[{"url":"https://content.alloder.ru/one.png"}]}})");
         http.on(QStringLiteral("/addons/2"), 200, R"({"picture":{"data":[]}})");
     }
 
@@ -91,6 +96,9 @@ private slots:
     void installedAddonsAreMarked();
     void seedAndSettingsPersist();
     void manualCheckRefreshesCatalog();
+    void queuedRowChecks();
+    void gitlabWarningKeepsOtherSources();
+    void manualUniverseFromDisk();
     void lateSearchKeepsCheckedRelease();
     void checkedReleaseUpdatesWholeBundle();
     void checkedReleaseKeepsCatalogMetadata();
@@ -162,7 +170,8 @@ void TstCatalog::failedScreenshotIsNotCached()
     Fixture f;
     HttpResponse serverError;
     serverError.status = 500;
-    f.http.rules.prepend({.urlContains = QStringLiteral("img.test/one.png"), .response = serverError, .verb = QString()});
+    f.http.rules.prepend(
+        {.urlContains = QStringLiteral("content.alloder.ru/one.png"), .response = serverError, .verb = QString()});
     f.serveCatalog(twoAddons());
     f.service.loadCatalog({});
 
@@ -352,6 +361,91 @@ void TstCatalog::installedAddonsAreMarked()
     QCOMPARE(reinstall.first().sources.size(), 2);
 }
 
+void TstCatalog::manualUniverseFromDisk()
+{
+    const QTemporaryDir tmp;
+    const auto path = tmp.filePath(u"Universe/"_s);
+    QVERIFY(FsUtil::writeFileAtomic(path + test::kManifestFile,
+        "<UIAddon><Name>Universe</Name><userAddonInfo><author>OLDodin</author>"
+        "<version></version></userAddonInfo></UIAddon>"));
+    QVERIFY(FsUtil::writeFileAtomic(path + u"name.txt",
+        QByteArray::fromHex("fffe55006e00690076006500720073006500200076002e0033002e0034002e0031003100")));
+    const auto installed = buildInstalledRows(InstalledScanner::scan(tmp.path()), {}, {});
+    QCOMPARE(installed.size(), 1);
+    Fixture f;
+    const QStringList authors{u"OLDodin"_s};
+    f.registry.github().configure(authors, {});
+    const auto rows = buildCatalogRows(f.registry.github().catalog(u"Universe"_s), installed, authors);
+    const auto match = std::ranges::find(rows, u"Universe"_s, &AddonRow::name);
+    QVERIFY(match != rows.cend());
+    QCOMPARE(match->installed.version(), u"3.4.11"_s);
+    QCOMPARE(match->operation.phase, RowPhase::UpdateAvailable);
+    QVERIFY(!match->installed.managed);
+}
+
+void TstCatalog::gitlabWarningKeepsOtherSources()
+{
+    Fixture f;
+    f.serveCatalog(twoAddons());
+    f.registry.gitlab().setBrowseSource(u"gitlab.example"_s, u"team"_s);
+    f.http.on(u"users/team/projects"_s, 503, "{}");
+    const auto catalog = QCoro::waitFor(browse(&f.registry, {}, {}));
+    QCOMPARE(catalog.offers.size(), 2U);
+    QCOMPARE(catalog.warnings.size(), 1);
+    QCOMPARE(catalog.warnings.first().httpStatus, 503);
+}
+
+void TstCatalog::queuedRowChecks()
+{
+    DeferredHttpClient http;
+    TokenStore tokens(TokenStore::Backing::Memory);
+    ProviderRegistry registry(http, tokens);
+    Database db;
+    QVERIFY(db.open(u":memory:"_s));
+    OperationManager busy;
+    AddonTableModel model;
+    QList<AddonRow> rows;
+    for (const auto &name : {u"First"_s, u"Second"_s}) {
+        AddonRow row;
+        row.installed.name = name;
+        row.installed.managed = true;
+        const auto ref = registry.github().parseRef(u"Author/" + name);
+        QVERIFY(ref);
+        row.installed.sourceRef = *ref;
+        row.sources.add({.ref = *ref, .version = {}});
+        rows.append(row);
+    }
+    model.setRows(rows);
+    InstallCoordinator installer(http, db, registry, &model, &busy,
+                                 [] { return QString(); }, [] { return TextEncoding::Utf8; });
+    http.on(u"/releases?"_s, 200,
+            R"([{"tag_name":"v2","assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])");
+    const auto queue = [&] {
+        for (const auto &name : {u"First"_s, u"Second"_s, u"First"_s, u"Second"_s})
+            installer.checkForUpdates(busy.token(), InstallCoordinator::Check::Manual, name);
+    };
+    queue();
+    QVERIFY(busy.isBusy());
+    busy.cancel();
+    QTRY_VERIFY(!busy.isBusy());
+    QVERIFY(http.requested.isEmpty());
+    std::stop_source other;
+    installer.checkForUpdates(busy.token(), InstallCoordinator::Check::Background, u"First"_s);
+    installer.checkForUpdates(other.get_token(), InstallCoordinator::Check::Manual, u"Second"_s);
+    other.request_stop();
+    QTRY_VERIFY(!busy.isBusy());
+    QCOMPARE(http.requested.size(), 1);
+    QVERIFY(http.requested.first().contains(u"/First/"));
+    http.requested.clear();
+    queue();
+    QTRY_VERIFY(!busy.isBusy());
+    QCOMPARE(http.requested.size(), 2);
+    for (const auto &row : model.rows()) {
+        QCOMPARE(row.update.latestVersion, u"v2"_s);
+        QVERIFY(!row.operation.checking);
+    }
+}
+
 void TstCatalog::manualCheckRefreshesCatalog()
 {
     Fixture f;
@@ -395,10 +489,17 @@ void TstCatalog::manualCheckRefreshesCatalog()
     QVERIFY(model->setData(source, 1, AddonTableModel::ActiveSourceRole));
     QCOMPARE(model->rowAt(0)->source().type, SourceType::Alloder);
     f.http.rules.last().response.body = R"([{"tag_name":"v3","assets":[{"name":"m.zip","browser_download_url":"https://x/m.zip"}]}])";
+    // A repeat uses the previous manual answer. Changing account must
+    // force a new check, even if the previous one just finished.
+    installer.checkForUpdates({});
+    QCOMPARE(f.http.requested.filter(u"/releases?"_s).size(), 2);
+    QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v2"_s);
+    QVERIFY(f.tokens.setToken(u"github.com"_s, u"other"_s));
     installer.checkForUpdates({});
     QCOMPARE(model->rowAt(0)->source().type, SourceType::Alloder);
     QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v3"_s);
     f.http.failOn(u"/releases?"_s);
+    QVERIFY(f.tokens.setToken(u"github.com"_s, {}));
     installer.checkForUpdates({});
     QCOMPARE(f.installed.rowAt(0)->operation.phase, RowPhase::CheckError);
     QCOMPARE(model->rowAt(0)->sources.all().first().version, u"v3"_s);
@@ -606,10 +707,10 @@ void TstCatalog::seedAndSettingsPersist()
         QCOMPARE(console.size(), 1);
         QCOMPARE(console.front().fileName, u"Console.zip"_s);
         QVERIFY(f.http.requested.isEmpty());
-        QVERIFY(db.setSetting(u"gitlabBrowseNamespace"_s, u"ltr"_s));
+        QVERIFY(db.setSetting(u"gitlabBrowseNamespace"_s, u"team"_s));
         QVERIFY(CatalogSettings::load(db).nameSpace.isEmpty());
         settings.authors = {u"Other"_s, u"OLDodin"_s};
-        settings.nameSpace = u"ltr"_s;
+        settings.nameSpace = u"team"_s;
         QVERIFY(settings.save(db));
     }
     {
@@ -617,14 +718,14 @@ void TstCatalog::seedAndSettingsPersist()
         QVERIFY(db.open(path));
         auto settings = CatalogSettings::load(db);
         QCOMPARE(settings.authors, QStringList({u"Other"_s, u"OLDodin"_s}));
-        QCOMPARE(settings.nameSpace, u"ltr"_s);
+        QCOMPARE(settings.nameSpace, u"team"_s);
         settings.authors.clear();
         QVERIFY(settings.save(db));
     }
     Database db;
     QVERIFY(db.open(path));
     QVERIFY(CatalogSettings::load(db).authors.isEmpty());
-    QCOMPARE(CatalogSettings::load(db).nameSpace, u"ltr"_s);
+    QCOMPARE(CatalogSettings::load(db).nameSpace, u"team"_s);
 }
 
 void TstCatalog::githubPriorityAndAlloderDetails()
@@ -652,7 +753,10 @@ void TstCatalog::githubPriorityAndAlloderDetails()
     const QSignalSpy ready(&f.service, &CatalogService::catalogDetailsReady);
     f.service.fetchCatalogDetails(0);
     QCOMPARE(ready.size(), 1);
-    QCOMPARE(ready.first().size(), 3);
+    QCOMPARE(ready.first().size(), 4);
+    const auto notice = ready.first().at(3).value<AlloderNotice>();
+    QCOMPARE(notice.author, u"Alice"_s);
+    QCOMPARE(notice.license, u"MIT"_s);
     QCOMPARE(ready.first().at(1).toStringList().size(), 1);
 
     auto global = offer(u"UniverseMeter"_s, SourceType::GitHub, u"2.0"_s);

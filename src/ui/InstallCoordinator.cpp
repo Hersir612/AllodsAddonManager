@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/InstallCoordinator.h"
+#include "core/HttpStatus.h"
 
 #include "application/InstallService.h"
 #include "core/Http.h"
 #include "core/ISourceProvider.h"
 #include "providers/GitHubProvider.h"
+#include "providers/AlloderProvider.h"
+#include "ui/AlloderDialog.h"
+#include <QApplication>
 #include "providers/ProviderRegistry.h"
 #include "ui/AddonTableModel.h"
 #include "application/OperationManager.h"
@@ -13,6 +17,7 @@
 #include <QPointer>
 #include <QScopeGuard>
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -23,13 +28,8 @@ InstallCoordinator::InstallCoordinator(IHttpClient &http, Database &db, Provider
                                        AddonTableModel *installed, OperationManager *busy,
                                        std::move_only_function<QString()> addonsRoot,
                                        std::move_only_function<TextEncoding()> localeEncoding, QObject *parent)
-    : QObject(parent)
-    , m_registry(registry)
-    , m_installed(installed)
-    , m_busy(busy)
-    , m_addonsRoot(std::move(addonsRoot))
-    , m_localeEncoding(std::move(localeEncoding))
-    , m_installer(http, db)
+    : QObject(parent), m_http(http), m_db(db), m_registry(registry), m_installed(installed), m_busy(busy),
+      m_addonsRoot(std::move(addonsRoot)), m_localeEncoding(std::move(localeEncoding)), m_installer(http, db)
 {
 }
 
@@ -54,9 +54,38 @@ QString InstallCoordinator::progressText(const InstallProgress &progress)
 
 void InstallCoordinator::checkForUpdates(std::stop_token token, Check kind, std::optional<QString> name)
 {
+    if (token.stop_requested())
+        return;
+    if (name && !m_checks.isEmpty() && !m_checkStop.stop_requested()) {
+        const auto covered = [&](const CheckRequest &request) {
+            return request.token == token && (request.name == name || (!request.name && request.kind == Check::Manual));
+        };
+        if (!std::ranges::any_of(m_checks, covered))
+            m_checks.append({.token = std::move(token), .kind = kind, .name = std::move(name)});
+        return;
+    }
     m_checkStop.request_stop();
     m_checkStop = std::stop_source();
-    QCoro::connect(doCheckForUpdates(std::move(token), m_checkStop, kind, std::move(name)), this, [] {});
+    m_checks = {{.token = std::move(token), .kind = kind, .name = std::move(name)}};
+    QCoro::connect(runChecks(m_checkStop), this, [] {});
+}
+
+QCoro::Task<void> InstallCoordinator::runChecks(std::stop_source check)
+{
+    const QPointer<InstallCoordinator> self(this);
+    const BusyScope guard(m_busy);
+    // Keep the busy interval continuous, including between queued row checks.
+    // A replacing full check owns its own queue and cancellation source.
+    while (self && m_checkStop == check && !check.stop_requested() && !m_checks.isEmpty()) {
+        const auto request = m_checks.constFirst();
+        if (!request.token.stop_requested())
+            co_await doCheckForUpdates(request.token, check, request.kind, request.name);
+        if (!self || m_checkStop != check)
+            co_return;
+        m_checks.removeFirst();
+    }
+    if (self && m_checkStop == check)
+        m_checks.clear();
 }
 
 void InstallCoordinator::updateAll(std::stop_token token)
@@ -224,6 +253,9 @@ QCoro::Task<QStringList> InstallCoordinator::reconcileSources(std::stop_token to
     const auto apply = [self](const InstalledAddon &item, const auto &matches, const auto &alternatives) {
         if (self) {
             self->m_installed->updateRow(item.name, [&](AddonRow &row) {
+                if (row.installed.sourceRef.type == SourceType::Alloder
+                    && self->m_alloderInstalledDuringCheck.contains(row.installed.sourceRef.addonId))
+                    return;
                 if (!row.missing && row.installed.path == item.path)
                     addMatches(row, matches, alternatives);
             });
@@ -237,6 +269,12 @@ void InstallCoordinator::applyCheckResult(const Target &item, const Result<Relea
     const auto *current = m_installed->findByName(item.name);
     if (!current || current->installed.path != item.path || current->missing)
         return;
+    // A replacement may have the same ID, version and path. An older response
+    // must not supersede the installed file, even via another row of the bundle.
+    if (item.ref.type == SourceType::Alloder && m_alloderInstalledDuringCheck.contains(item.ref.addonId)) {
+        m_installed->updateRow(item.name, [](AddonRow &row) { row.operation.checking = false; });
+        return;
+    }
     if (!latest) {
         warnings << item.name + QStringLiteral(" · ") + latest.error().message;
         m_installed->updateRow(item.name, [&item, &latest](AddonRow &r) {
@@ -287,11 +325,13 @@ std::vector<InstallCoordinator::Target> InstallCoordinator::rowsToCheck(const st
 QCoro::Task<void> InstallCoordinator::doCheckForUpdates(std::stop_token global, std::stop_source check, Check kind,
                                                          std::optional<QString> name)
 {
-    const auto since = kind == Check::Manual ? std::chrono::steady_clock::now() : GitHubProvider::CheckStart::min();
+    const auto since = kind == Check::Manual ? std::optional(std::chrono::steady_clock::now()) : std::nullopt;
     const QPointer<InstallCoordinator> self(this);
-    const std::stop_callback forwardCancel(global, [check] { check.request_stop(); });
-    const auto token = check.get_token();
-    const BusyScope guard(m_busy);
+    std::stop_source active;
+    const auto cancel = [&active] { active.request_stop(); };
+    const std::stop_callback forwardCancel(global, cancel);
+    const std::stop_callback superseded(check.get_token(), cancel);
+    const auto token = active.get_token();
     // A replacement check inherits any Checking rows from its predecessor.
     // Cancel can arrive during source discovery, before we see those rows.
     const auto onCancel = qScopeGuard([self, global, check] {
@@ -302,6 +342,7 @@ QCoro::Task<void> InstallCoordinator::doCheckForUpdates(std::stop_token global, 
         }
     });
     QStringList warnings;
+    m_alloderInstalledDuringCheck.clear();
     if (!name)
         warnings = co_await reconcileSources(token);
     else
@@ -360,8 +401,112 @@ InstallCoordinator::Outcome InstallCoordinator::reportFailure(const QString &row
     return Outcome::Failed;
 }
 
-QCoro::Task<InstallCoordinator::Outcome> InstallCoordinator::doInstall(SourceRef ref, QString rowName, std::stop_token token,
-                                                Scope scope, QString batchLabel, std::optional<ReleaseInfo> preview)
+namespace {
+Error downloadLimit()
+{
+    return Error::rateLimited(InstallCoordinator::tr("Alloder.ru download limit reached. Try again later."));
+}
+
+Error missingCard(const Result<ReleaseInfo> &release)
+{
+    return release ? Error::parse(InstallCoordinator::tr("Missing Alloder.ru metadata.")) : release.error();
+}
+
+QCoro::Task<InstallService::Outcome> completed(InstallService::Outcome outcome)
+{
+    co_return outcome;
+}
+} // namespace
+
+QCoro::Task<InstallCoordinator::Reviews> InstallCoordinator::reviewAlloder(QList<SourceRef> refs, std::stop_token token)
+{
+    const QPointer<InstallCoordinator> self(this);
+    Reviews reviews;
+    QMap<QString, ReleaseInfo> releases;
+    QList<AlloderNotice> notices;
+    std::optional<Error> blocked;
+    if (!m_downloads.available())
+        blocked = downloadLimit();
+    for (const auto &ref : std::as_const(refs)) {
+        if (token.stop_requested())
+            co_return Reviews{};
+        if (releases.contains(ref.addonId) || reviews.contains(ref.addonId))
+            continue;
+        if (blocked) {
+            reviews.insert(ref.addonId, std::unexpected(*blocked));
+            continue;
+        }
+        auto release = co_await m_registry.alloder().fetchLatest(ref, token);
+        if (!self || token.stop_requested())
+            co_return Reviews{};
+        if (!release || !release->alloder) {
+            auto error = missingCard(release);
+            if (error.kind == Error::Kind::RateLimited) {
+                error.message = tr("Alloder.ru request limit reached. Try again later.");
+                blocked = error;
+            }
+            reviews.insert(ref.addonId, std::unexpected(std::move(error)));
+            continue;
+        }
+        notices << *release->alloder;
+        releases.insert(ref.addonId, *release);
+    }
+    if (releases.isEmpty())
+        co_return reviews;
+    const auto approval = co_await approveAlloder(std::move(notices), token);
+    if (!self || token.stop_requested())
+        co_return Reviews{};
+    for (auto [id, release] : releases.asKeyValueRange()) {
+        if (approval)
+            reviews.insert(id, Reviewed{.release = std::move(release), .approval = *approval});
+        else
+            reviews.insert(id, std::unexpected(approval.error()));
+    }
+    co_return reviews;
+}
+
+QCoro::Task<Result<AlloderApproval>> InstallCoordinator::approveAlloder(QList<AlloderNotice> notices,
+                                                                       std::stop_token token)
+{
+    const QPointer<InstallCoordinator> self(this);
+    auto terms = co_await AlloderTerms::fetch(&m_http, token);
+    if (!self || token.stop_requested())
+        co_return std::unexpected(Error::cancelled());
+    if (!terms)
+        co_return std::unexpected(
+            Error::network(tr("Cannot load the current Alloder.ru agreement. Download cancelled.")));
+    const auto accepted = terms->accepted(m_db);
+    if (!accepted)
+        co_return std::unexpected(accepted.error());
+    AlloderDialog review(*terms, notices, *accepted);
+    if (review.exec() != QDialog::Accepted || !self || token.stop_requested())
+        co_return std::unexpected(Error::cancelled());
+    if (!*accepted) {
+        if (auto saved = terms->accept(m_db); !saved)
+            co_return std::unexpected(saved.error());
+    }
+    co_return AlloderApproval::check(m_db, *terms);
+}
+
+void InstallCoordinator::reportDownloadError(Error &error, SourceType type)
+{
+    if (type != SourceType::Alloder)
+        return;
+    if (error.kind == Error::Kind::Auth) {
+        error.message = error.httpStatus
+            ? tr("The Alloder download was refused (HTTP %1). Installed files were preserved.").arg(*error.httpStatus)
+            : tr("Alloder.ru user agreement is no longer accepted. Confirm it again before downloading.");
+    } else if (error.httpStatus == httpStatus::kConflict) {
+        error.message = tr("The Alloder file changed. Review the current release and try again.");
+    } else if (error.httpStatus == httpStatus::kTooManyRequests) {
+        m_downloads.throttle();
+        error.message = tr("The Alloder download was refused (HTTP 429). Try again in a minute.");
+    }
+}
+
+QCoro::Task<InstallCoordinator::Outcome>
+InstallCoordinator::doInstall(SourceRef ref, QString rowName, std::stop_token token, Scope scope, QString batchLabel,
+                              std::optional<ReleaseInfo> preview, std::optional<AlloderApproval> approval)
 {
     auto *p = m_registry.forType(ref.type);
     if (!p) {
@@ -372,7 +517,8 @@ QCoro::Task<InstallCoordinator::Outcome> InstallCoordinator::doInstall(SourceRef
     request.addonsRoot = m_addonsRoot();
     request.localeEncoding = m_localeEncoding();
     request.ref = ref;
-    if (const auto planned = InstallService::plan(request, m_installed->inventory(), rowName.isEmpty() ? std::nullopt : std::optional<QString>(rowName)); !planned) {
+    const auto selected = rowName.isEmpty() ? std::nullopt : std::optional<QString>(rowName);
+    if (const auto planned = InstallService::plan(request, m_installed->inventory(), selected); !planned) {
         emit status(planned.error().message);
         co_return Outcome::Failed;
     }
@@ -404,33 +550,99 @@ QCoro::Task<InstallCoordinator::Outcome> InstallCoordinator::doInstall(SourceRef
 
     if (!self)
         co_return Outcome::Cancelled;
+    if (ref.type == SourceType::Alloder && !approval) {
+        QList<SourceRef> refs{ref};
+        const auto reviews = co_await reviewAlloder(std::move(refs), stop.get_token());
+        if (!self)
+            co_return Outcome::Cancelled;
+        const auto reviewed = reviews.value(ref.addonId, std::unexpected(Error::cancelled()));
+        if (!reviewed)
+            co_return reportFailure(rowName, reviewed.error(), scope);
+        preview = reviewed->release;
+        approval = reviewed->approval;
+    }
+    // Other operations can start while a card or confirmation dialog is open.
+    // The pinned preview reaches the first download report without suspending.
+    const bool alloder = ref.type == SourceType::Alloder;
+    if (alloder && !m_downloads.available())
+        co_return reportFailure(rowName, downloadLimit(), scope);
     InstallService::Events events;
-    events.progress = [self, rowName, batchLabel](const InstallProgress &progress) {
-        if (self)
-            self->showProgress(rowName, batchLabel, progress);
-    };
+    events.alloder = std::move(approval);
+    events.progress = trackDownload(rowName, batchLabel);
     const auto outcome = co_await InstallService::execute(m_installer, p, std::move(request), preview,
                                                          std::move(events), stop.get_token());
     if (!self)
         co_return Outcome::Cancelled;
     if (!outcome) {
-        const auto result = reportFailure(rowName, outcome.error().error, scope);
+        auto error = outcome.error().error;
+        reportDownloadError(error, ref.type);
+        const auto result = reportFailure(rowName, error, scope);
         if (self)
             m_retries.record(original, ref, preview, result);
         co_return result;
     }
 
     m_retries.record(original, ref, preview, Outcome::Updated);
+    reportInstalled(*outcome, preview, batchLabel, scope);
+    co_return Outcome::Updated;
+}
+
+Installer::ProgressFn InstallCoordinator::trackDownload(const QString &rowName, const QString &batchLabel)
+{
+    return [self = QPointer(this), rowName, batchLabel](const InstallProgress &progress) {
+        if (self)
+            self->showProgress(rowName, batchLabel, progress);
+    };
+}
+
+void InstallCoordinator::recordAlloderInstall(const InstallOutcome &outcome, const ReleaseInfo &release)
+{
+    if (outcome.installed.empty())
+        return;
+    const auto checked = UpdateService::checkedOffer(outcome.installed.front().sourceRef, release);
+    if (!m_checks.isEmpty())
+        m_alloderInstalledDuringCheck.insert(checked.ref.addonId);
+    const QPointer<InstallCoordinator> self(this);
+    for (const auto &addon : outcome.installed) {
+        m_retries.forget(addon.name);
+        m_installed->updateRow(addon.name, [&addon, &checked](AddonRow &row) {
+            row.installed = addon;
+            row.sources.add(checked);
+            row.sources.activate(addon.sourceRef);
+            row.selection.sourceChosen = false;
+            row.update.latestVersion = checked.version;
+            row.update.hasUpdate = false;
+            row.operation = {};
+            row.operation.phase = RowPhase::UpToDate;
+        });
+        if (!self)
+            return;
+    }
+    emit releaseChecked(checked, release.publishedAt);
+}
+
+void InstallCoordinator::reportInstalled(const InstallOutcome &outcome, const std::optional<ReleaseInfo> &preview, const QString &batchLabel,
+                                         Scope scope)
+{
+    const QPointer<InstallCoordinator> self(this);
+    if (preview && preview->alloder)
+        recordAlloderInstall(outcome, *preview);
+    if (!self)
+        return;
     QStringList installed;
-    for (const auto &a : outcome->installed)
+    for (const auto &a : outcome.installed)
         installed << a.name + QLatin1Char(' ') + a.trackedVersion;
     emit status(batchLabel + tr("Installed %1").arg(installed.join(QStringLiteral(", "))));
-    if (ref.type == SourceType::GitLab)
-        emit gitLabInstalled(*outcome);
+    if (!self)
+        return;
+    if (!outcome.installed.empty() && outcome.installed.front().sourceRef.type == SourceType::GitLab)
+        emit gitLabInstalled(outcome);
+    if (!self)
+        return;
     if (scope == Scope::Single) {
         emit needsRescan();
     } else {
-        for (const auto &addon : outcome->installed) {
+        for (const auto &addon : outcome.installed) {
             m_installed->updateRow(addon.name, [&addon](AddonRow &row) {
                 row.installed = addon;
                 row.selection.selected = false;
@@ -441,7 +653,6 @@ QCoro::Task<InstallCoordinator::Outcome> InstallCoordinator::doInstall(SourceRef
             });
         }
     }
-    co_return Outcome::Updated;
 }
 
 void InstallCoordinator::resetProfile()
@@ -450,11 +661,19 @@ void InstallCoordinator::resetProfile()
     m_retries.clear();
 }
 
-QCoro::Task<void> InstallCoordinator::doUpdate(std::optional<QStringList> names, std::stop_token token)
+bool InstallCoordinator::canUpdate(const Target &target) const
 {
-    const QPointer<InstallCoordinator> self(this);
+    const auto *row = m_installed->findByName(target.name);
+    return row != nullptr && !row->missing && row->installed.path == target.path && row->update.hasUpdate &&
+           row->source() == target.ref;
+}
+
+std::vector<InstallCoordinator::Target> InstallCoordinator::updateTargets(const std::optional<QStringList> &names) const
+{
     std::vector<Target> targets;
     for (const auto &row : m_installed->rows()) {
+        if (names && !names->contains(row.installed.name))
+            continue;
         if (!row.ambiguous && row.update.hasUpdate && !row.missing && row.source().isValid())
             targets.push_back({
                 .name = row.installed.name,
@@ -462,15 +681,53 @@ QCoro::Task<void> InstallCoordinator::doUpdate(std::optional<QStringList> names,
                 .path = row.installed.path,
             });
     }
+    return targets;
+}
+
+std::optional<QCoro::Task<InstallCoordinator::Outcome>> InstallCoordinator::startUpdate(
+    const Target &target, const Reviews &reviews, const std::stop_token &token, const QString &label)
+{
+    if (!canUpdate(target))
+        return std::nullopt;
+    if (target.ref.type != SourceType::Alloder)
+        return doInstall(target.ref, target.name, token, Scope::Batch, label);
+    const auto reviewed = reviews.constFind(target.ref.addonId);
+    if (reviewed == reviews.cend())
+        return std::nullopt;
+    if (!*reviewed) {
+        if (reviewed->error().kind == Error::Kind::Cancelled)
+            return std::nullopt;
+        return completed(reportFailure(target.name, reviewed->error(), Scope::Batch));
+    }
+    return doInstall(target.ref, target.name, token, Scope::Batch, label, (*reviewed)->release, (*reviewed)->approval);
+}
+
+QCoro::Task<void> InstallCoordinator::doUpdate(std::optional<QStringList> names, std::stop_token token)
+{
+    const QPointer<InstallCoordinator> self(this);
+    auto targets = updateTargets(names);
     const BusyScope guard(m_busy);
-    const auto start = [self, token](const Target &target, qsizetype position, qsizetype total)
-        -> std::optional<QCoro::Task<Outcome>> {
+    QList<SourceRef> refs;
+    for (const auto &target : targets)
+        if (target.ref.type == SourceType::Alloder)
+            refs << target.ref;
+    Reviews reviews;
+    if (!refs.isEmpty()) {
+        reviews = co_await reviewAlloder(std::move(refs), token);
+        if (!self || token.stop_requested())
+            co_return;
+        if (std::ranges::any_of(reviews, [](const auto &review) {
+                return !review && review.error().kind == Error::Kind::Cancelled;
+            }))
+            emit status(tr("Alloder.ru updates skipped."));
+    }
+    if (!self)
+        co_return;
+    const auto start = [self, token, reviews](const Target &target, qsizetype position,
+                                              qsizetype total) -> std::optional<QCoro::Task<Outcome>> {
         if (!self)
             return std::nullopt;
-        const auto *row = self->m_installed->findByName(target.name);
-        if (!row || row->missing || row->installed.path != target.path || !row->update.hasUpdate || row->source() != target.ref)
-            return std::nullopt;
-        return self->doInstall(target.ref, target.name, token, Scope::Batch, tr("[%1/%2] ").arg(position).arg(total));
+        return self->startUpdate(target, reviews, token, tr("[%1/%2] ").arg(position).arg(total));
     };
     const auto result = co_await InstallService::updateBatch(std::move(targets), std::move(names), token, start);
     if (!self)

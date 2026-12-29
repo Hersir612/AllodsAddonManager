@@ -7,6 +7,7 @@
 #include <QCoro/QCoroTask>
 
 #include <chrono>
+#include <optional>
 #include <stop_token>
 #include <vector>
 
@@ -21,7 +22,8 @@ struct CatalogOffer {
     bool prerelease = false;
     VersionOrigin versionOrigin = VersionOrigin::Current;
     std::optional<Revisions> revisions = std::nullopt; // dependency commit SHAs at this source
-    QString revision{}; // main addon commit SHA (branch/deployment sources; empty for releases)
+    QString revision{}; // commit SHA or Alloder file identity
+    std::optional<AlloderNotice> alloder = std::nullopt;
 };
 
 // The download sources known for one addon, and which of them is in use.
@@ -99,6 +101,6 @@ using OnMatches = std::move_only_function<void(const InstalledAddon &, const std
 
 using OnChecked = std::move_only_function<void(const Target &, const Result<ReleaseInfo> &)>;
 QCoro::Task<void> check(ProviderRegistry *registry, std::vector<Target> items, std::stop_token token,
-                         std::chrono::steady_clock::time_point since, OnChecked checked);
+                         std::optional<std::chrono::steady_clock::time_point> since, OnChecked checked);
 } // namespace UpdateService
 } // namespace aam

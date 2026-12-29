@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "application/UpdateService.h"
+#include "core/AlloderProtocol.h"
 
 #include "core/AddonMatch.h"
 #include "core/Version.h"
 #include "providers/Catalog.h"
+#include "providers/AlloderProvider.h"
 #include "providers/ProviderRegistry.h"
 #include "providers/GitHubProvider.h"
 
 #include <QFileInfo>
+#include <QMap>
 #include <QSet>
 
 #include <algorithm>
+#include <iterator>
+#include <map>
 #include <numeric>
 #include <ranges>
 
@@ -32,14 +37,33 @@ const SourceRef &SourceList::activeRef() const noexcept
     return source ? source->ref : kNone;
 }
 
+namespace {
+void retainAttribution(CatalogOffer &source, const CatalogOffer &known)
+{
+    if (source.ref.type == SourceType::Alloder && source.version == known.version && source.revision.isEmpty())
+        source.revision = known.revision;
+    if (source.ref.type == SourceType::Alloder && !source.alloder && known.alloder) {
+        source.alloder = known.alloder;
+        if (source.version != known.version || source.revision != known.revision) {
+            source.alloder->license.clear();
+            source.alloder->licenseState = LicenseState::Pending;
+            source.alloder->version = source.version;
+            source.alloder->revision = source.revision;
+        }
+    }
+}
+} // namespace
+
 void SourceList::add(CatalogOffer source)
 {
     if (!source.ref.isValid())
         return;
     const auto known = std::ranges::find(m_sources, source.ref, &CatalogOffer::ref);
     if (known != m_sources.end()) {
-        if (!source.version.isEmpty())
+        if (!source.version.isEmpty()) {
+            retainAttribution(source, *known);
             *known = std::move(source);
+        }
         return;
     }
     if (source.ref.type == SourceType::GitLab) {
@@ -119,7 +143,8 @@ void SourceList::addMatches(const std::vector<AddonInfo> &matches, const std::ve
     for (const auto *offers : {&matches, &alternatives})
         for (const auto &offer : *offers)
             add({.ref = offer.sourceRef, .version = offer.latestVersion,
-                 .prerelease = offer.prerelease, .versionOrigin = offer.versionOrigin,});
+                 .prerelease = offer.prerelease, .versionOrigin = offer.versionOrigin,
+                 .revision = offer.alloderRevision,});
     if (ambiguous)
         clearChoice();
 }
@@ -132,14 +157,26 @@ bool UpdateStatus::available(const InstalledAddon &installed, const CatalogOffer
     // empty. Offers without a plan carry no dependency information.
     if (entry->revisions && *entry->revisions != installed.revisions)
         return true;
-    if (!entry->revision.isEmpty() && entry->revision != installed.revision)
-        return true;
+    if (!entry->revision.isEmpty() && entry->revision != installed.revision) {
+        if (entry->ref.type != SourceType::Alloder)
+            return true;
+        // A legacy installation has no known file identity. Never infer a
+        // replacement by comparing unrelated providers or older versions.
+        if (!installed.revision.isEmpty() && installed.sourceRef.type == SourceType::Alloder
+            && entry->ref.addonId == installed.sourceRef.addonId && entry->version == installed.version())
+            return true;
+    }
     return isNewerVersion(installed.version(), latestVersion);
 }
 
 CatalogOffer UpdateService::checkedOffer(const SourceRef &source, const ReleaseInfo &release)
 {
     CatalogOffer offer{.ref = source, .version = release.version, .prerelease = release.prerelease};
+    if (release.alloder) {
+        offer.revision = release.alloder->revision;
+        if (!release.alloder->title.isEmpty())
+            offer.alloder = release.alloder;
+    }
     if (release.deployment) {
         offer.revision = release.deployment->revision;
         auto &revisions = offer.revisions.emplace();
@@ -180,10 +217,75 @@ QCoro::Task<QStringList> UpdateService::discover(ProviderRegistry *registry, QLi
     co_return warnings;
 }
 
+namespace {
+using UpdateService::Target;
+
+Result<ReleaseInfo> alloderRelease(const Result<AlloderVersions> &versions, const QString &id)
+{
+    if (!versions)
+        return std::unexpected(versions.error());
+    const auto found = versions->constFind(id);
+    if (found == versions->constEnd())
+        return std::unexpected(Error::notFound(QStringLiteral("Alloder addon not found")));
+    ReleaseInfo latest;
+    latest.version = found->version;
+    auto &notice = latest.alloder.emplace();
+    notice.addonId = id;
+    notice.revision = found->revision;
+    return latest;
+}
+
+QCoro::Task<void> checkAlloder(AlloderProvider *provider, std::vector<Target> items, std::stop_token token,
+                               UpdateService::OnChecked *checked)
+{
+    // Check each Alloder ID once, including multiple installed folders from one package.
+    std::map<QString, std::vector<Target>> groups;
+    QStringList ids;
+    for (const auto &item : items) {
+        if (token.stop_requested())
+            co_return;
+        if (!AlloderProvider::validId(item.ref.addonId)) {
+            (*checked)(item, std::unexpected(Error::parse(QStringLiteral("Invalid Alloder ID"))));
+            continue;
+        }
+        auto &rows = groups.try_emplace(item.ref.addonId).first->second;
+        if (rows.empty())
+            ids.append(item.ref.addonId);
+        rows.push_back(item);
+    }
+    constexpr qsizetype kIdsPerCheck = alloder::kIdsPerCheck;
+    for (qsizetype offset = 0; offset < ids.size() && !token.stop_requested(); offset += kIdsPerCheck) {
+        const auto batch = ids.mid(offset, kIdsPerCheck);
+        const auto replies = co_await provider->versions(batch, token);
+        // A 429 applies to the whole client. Report it for the remaining IDs
+        // without issuing another request while the server is throttling us.
+        const bool throttled = !replies && replies.error().kind == Error::Kind::RateLimited;
+        const auto affected = throttled ? ids.mid(offset) : batch;
+        for (const auto &id : affected) {
+            const auto latest = alloderRelease(replies, id);
+            for (const auto &row : groups.at(id)) {
+                if (token.stop_requested())
+                    co_return;
+                (*checked)(row, latest);
+            }
+        }
+        if (throttled)
+            co_return;
+    }
+}
+} // namespace
+
 QCoro::Task<void> UpdateService::check(ProviderRegistry *registry, std::vector<Target> items,
-                                      std::stop_token token, std::chrono::steady_clock::time_point since,
+                                      std::stop_token token, std::optional<std::chrono::steady_clock::time_point> since,
                                       OnChecked checked)
 {
+    const auto isAlloder = [](const auto &item) { return item.ref.type == SourceType::Alloder; };
+    std::vector<Target> alloder;
+    std::ranges::copy_if(items, std::back_inserter(alloder), isAlloder);
+    if (!alloder.empty()) {
+        std::erase_if(items, isAlloder);
+        co_await checkAlloder(&registry->alloder(), std::move(alloder), token, &checked);
+    }
     // Bounded concurrency: a batch of requests is started together and awaited
     // in order before the next batch begins.
     constexpr int kBatchSize = 4;

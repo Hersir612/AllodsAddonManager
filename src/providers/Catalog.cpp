@@ -13,6 +13,8 @@
 #include <QSet>
 
 #include <algorithm>
+#include <ranges>
+#include <utility>
 
 namespace aam {
 using namespace Qt::StringLiterals;
@@ -171,7 +173,7 @@ QCoro::Task<CatalogResult> browse(ProviderRegistry *registry, QString query, std
     auto &gh = registry->github();
     CatalogResult result;
     auto alloder = registry->forType(SourceType::Alloder)->search(query, token);
-    auto gitlab = registry->gitlab().search(query, token);
+    auto gitlab = registry->gitlab().searchCatalog(query, token);
     std::optional<QCoro::Task<CatalogResult>> global;
     if (!query.isEmpty())
         global.emplace(gh.searchCatalog(query + u" allods"_s, token));
@@ -184,7 +186,9 @@ QCoro::Task<CatalogResult> browse(ProviderRegistry *registry, QString query, std
             result.warnings << found.error();
     };
     collect(co_await alloder);
-    collect(co_await gitlab);
+    auto projects = co_await gitlab;
+    result.offers.append_range(projects.offers | std::views::as_rvalue);
+    result.warnings.append(std::move(projects.warnings));
     if (preview && !token.stop_requested() && (!refresh.isReady() || (global && !global->isReady()))) {
         auto partial = result.offers;
         const auto snapshot = gh.catalog(query);

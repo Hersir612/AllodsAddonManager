@@ -19,6 +19,27 @@ namespace {
 }
 } // namespace
 
+const CatalogOffer *AddonRow::alloderOffer() const noexcept
+{
+    if (source().type == SourceType::Alloder)
+        return sources.active();
+    // Other providers can use Alloder details from the same catalog group.
+    const auto &offers = sources.all();
+    const auto found = std::ranges::find_if(offers, [](const CatalogOffer &entry) {
+        return entry.ref.type == SourceType::Alloder;
+    });
+    return found == offers.end() ? nullptr : &*found;
+}
+
+const QString &AddonRow::author() const noexcept
+{
+    if (!catalog)
+        return installed.author;
+    if (const auto *active = sources.active(); active && active->alloder)
+        return active->alloder->author;
+    return catalog->author;
+}
+
 QList<InstalledAddon> AddonTableModel::inventory() const
 {
     QList<InstalledAddon> items;

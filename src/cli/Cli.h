@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <QStringList>
+
+#include <expected>
 #include <optional>
 
 // The headless commands (`--scan`, `--install`, `--make-update`, …): what
@@ -17,6 +20,16 @@ enum class ExitCode : int {
     FetchFailed = 4,   // the release could not be fetched
     InstallFailed = 5, // fetched, but the install failed
 };
+
+struct InstallOptions {
+    QString input;
+    QString addonsRoot;
+    QString acceptedDigest;
+    bool cp1251 = false;
+};
+
+// Validate options before selecting a profile or creating a directory.
+[[nodiscard]] std::expected<InstallOptions, ExitCode> parseInstallOptions(const QStringList &args);
 
 // If the command line names a command, run it and return its exit code;
 // nullopt when it does not, so the caller starts the GUI.

@@ -59,11 +59,11 @@ struct RedirectVerdict {
 
 // Decide each redirect of `reply`, which was sent to `origin`. `verdict` must
 // outlive the reply's event handling (it lives on the awaiting coroutine frame).
-void watchRedirects(QNetworkReply *reply, const QUrl &origin, Credentials sent, RedirectVerdict &verdict)
+void watchRedirects(QNetworkReply *reply, const HttpRequest &request, Credentials sent, RedirectVerdict &verdict)
 {
     QObject::connect(reply, &QNetworkReply::redirected, reply,
-                     [reply, origin, sent, &verdict](const QUrl &to) {
-                         if (isHttps(origin) && !isHttps(to)) {
+                     [reply, origin = request.url, reject = request.rejectRedirects, sent, &verdict](const QUrl &to) {
+                         if (reject || (isHttps(origin) && !isHttps(to))) {
                              verdict.refused = true;
                              reply->abort();
                          } else if (sent == Credentials::Withhold || sameOrigin(origin, to)) {
@@ -95,7 +95,7 @@ Result<HttpResponse> responseOf(const QNetworkReply &reply, const RedirectVerdic
         return std::unexpected(Error::cancelled());
     if (verdict.refused)
         return std::unexpected(
-            Error::network(QStringLiteral("refused a redirect from https to an insecure address")));
+            Error::network(QStringLiteral("refused an unsafe or unexpected redirect")));
     if (verdict.restartAt.isValid())
         return std::unexpected(Error::network(
             QStringLiteral("refused a redirect to another host (%1)").arg(verdict.restartAt.host())));
@@ -146,7 +146,7 @@ QCoro::Task<Result<HttpResponse>> QNetworkClient::get(HttpRequest req, std::stop
         CappedBody body;
         const ReplyPtr reply(m_nam.get(makeRequest(req, creds)));
         QNetworkReply *raw = reply.get();
-        watchRedirects(raw, req.url, creds, verdict);
+        watchRedirects(raw, req, creds, verdict);
 
         const auto read = [raw, &body, limit = req.maxResponseBytes] {
             if (limit)
@@ -196,7 +196,7 @@ QCoro::Task<Result<HttpResponse>> QNetworkClient::download(HttpRequest req, QStr
         RedirectVerdict verdict;
         const ReplyPtr reply(m_nam.get(makeRequest(req, creds)));
         QNetworkReply *raw = reply.get();
-        watchRedirects(raw, req.url, creds, verdict);
+        watchRedirects(raw, req, creds, verdict);
 
         // Stream the body to disk as it arrives (no full-file buffering) and report
         // progress. Both run on this (UI) thread while the coroutine is suspended. A
@@ -269,7 +269,7 @@ QCoro::Task<Result<HttpResponse>> QNetworkClient::send(HttpSend what, Progress o
     // A request with a body is never replayed elsewhere: a redirect that leaves
     // the origin while credentials are attached is reported as an error.
     RedirectVerdict verdict;
-    watchRedirects(raw, what.request.url, creds, verdict);
+    watchRedirects(raw, what.request, creds, verdict);
     if (onProgress)
         QObject::connect(raw, &QNetworkReply::uploadProgress, raw,
                          [onProgress](qint64 sent, qint64 total) { onProgress(sent, total); });
