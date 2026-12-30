@@ -7,7 +7,9 @@
 
 #include <expected>
 #include <functional>
+#include <iosfwd>
 #include <memory>
+#include <string_view>
 
 namespace aam::server {
 // One fixed host, one event loop. The system resolver can stay blocked after
@@ -42,6 +44,9 @@ private:
     asio::ssl::context m_tls { asio::ssl::context::tls_client };
     std::string m_authorization;
 };
+
+// Only fixed operation names and numeric diagnostics may reach the service journal.
+void logUpstreamStatus(std::ostream &out, unsigned status, std::string_view path);
 
 [[nodiscard]] std::optional<std::string> loadAuthorization(const char *directory);
 } // namespace aam::server

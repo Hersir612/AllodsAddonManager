@@ -9,6 +9,7 @@
 #include <boost/asio.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -541,21 +542,23 @@ TEST_CASE("Polling isolates version batches and fetches only the changed card")
 {
     Downloads f;
     const std::string page = "/addons?page=1&pageSize=100";
-    std::string first = "/addons/info/1";
-    const std::string second = "/addons/info/51";
+    constexpr std::size_t kGroupSize = 20;
+    constexpr std::size_t kCatalogCount = 59;
+    constexpr std::size_t kGroupCount = 3;
+    std::array<std::string, kGroupCount> paths;
+    std::array<json::array, kGroupCount> groups;
     json::array catalog;
-    json::array versions;
-    constexpr int kBatchSize = 50;
-    for (int id = 1; id <= kBatchSize + 1; ++id) {
+    for (std::size_t i = 0; i < kCatalogCount; ++i) {
+        const auto id = static_cast<int>(i + 1);
         const auto url = "https://gateway.alloder.ru/upload/addons/" + std::to_string(id) + "/test.pak";
         catalog.emplace_back(json::object{ { "id", id }, { "version", "1" }, { "title", "Test" },
             { "file", json::object{ { "url", url } } }, });
-        if (id <= kBatchSize) {
-            versions.emplace_back(json::object{ { "id", id }, { "lastVersion", "1" } });
-            if (id > 1)
-                first += "," + std::to_string(id);
-        }
+        auto &path = paths.at(i / kGroupSize);
+        path += path.empty() ? "/addons/info/" : ",";
+        path += std::to_string(id);
+        groups.at(i / kGroupSize).emplace_back(json::object{ { "id", id }, { "lastVersion", "1" } });
     }
+    const auto &[first, second, third] = paths;
     unsigned firstStatus = aam::httpStatus::kOk;
     f.gateway = Gateway{
         [&](const std::string &path) {
@@ -565,10 +568,11 @@ TEST_CASE("Polling isolates version batches and fetches only the changed card")
                 const json::object root{{"pagination", pagination}, {"data", catalog}};
                 return batchReply({.status = aam::httpStatus::kOk, .body = json::serialize(root)});
             }
-            if (path == first)
-                return batchReply({ .status = firstStatus, .body = json::serialize(versions) });
-            if (path == second)
-                return batchReply({ .status = aam::httpStatus::kOk, .body = R"([{"id":51,"lastVersion":"1"}])" });
+            for (std::size_t i = 0; i < paths.size(); ++i) {
+                if (path == paths.at(i))
+                    return batchReply({ .status = i == 0 ? firstStatus : aam::httpStatus::kOk,
+                                        .body = json::serialize(groups.at(i)), });
+            }
             if (path == "/addons/1")
                 return batchReply({ .status = aam::httpStatus::kOk, .body = json::serialize(catalog.at(0)) });
             return batchReply(failure(aam::httpStatus::kNotFound));
@@ -580,24 +584,30 @@ TEST_CASE("Polling isolates version batches and fetches only the changed card")
     f.refresh();
     REQUIRE(f.get("/v1/alloder" + first).status == 200);
     REQUIRE(f.get("/v1/alloder" + second).status == 200);
-    REQUIRE(f.calls == std::vector<std::string>{ page, first, second });
+    REQUIRE(f.get("/v1/alloder" + third).status == 200);
+    REQUIRE(f.calls == std::vector<std::string>{ page, first, second, third });
     f.calls.clear();
+    SECTION("Scheduled polling bypasses fresh client cache entries in every group")
+    {
+        f.refresh();
+        REQUIRE(f.calls == std::vector<std::string>{ first, second, third });
+    }
     f.now += 60s;
     SECTION("One change invalidates the page before the second batch")
     {
-        versions.at(0).at("lastVersion") = "2";
+        groups.front().at(0).at("lastVersion") = "2";
         catalog.at(0).at("version") = "2";
         catalog.at(0).at("file").at("url") = kOther;
         f.refresh();
-        REQUIRE(f.calls == std::vector<std::string>{ first, second, "/addons/1" });
+        REQUIRE(f.calls == std::vector<std::string>{ first, second, third, "/addons/1" });
     }
-    SECTION("A failure in the first batch leaves the second reachable")
+    SECTION("A failure in the first batch leaves later batches reachable")
     {
         firstStatus = aam::httpStatus::kBadGateway;
         f.refresh();
-        REQUIRE(f.calls == std::vector<std::string>{ first, second });
+        REQUIRE(f.calls == std::vector<std::string>{ first, second, third });
     }
-    SECTION("A shared throttle stops both batches")
+    SECTION("A shared throttle stops subsequent batches")
     {
         firstStatus = aam::httpStatus::kTooManyRequests;
         f.refresh();

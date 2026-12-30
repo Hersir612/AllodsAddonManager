@@ -12,6 +12,7 @@
 #include <charconv>
 #include <format>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <ranges>
 
@@ -42,6 +43,27 @@ constexpr std::size_t kMaxEntries = 4096;
 constexpr auto kMaxFollowed = static_cast<std::size_t>(alloder::kMaxPages) * alloder::kPageSize;
 constexpr std::size_t kCacheBytes = 32UZ * 1024 * 1024;
 constexpr std::string_view kPrefix = "/v1/alloder/addons";
+
+// Keep accepting 50 IDs from deployed clients. Alloder limits the comma-separated
+// segment itself to 100 characters and recommends groups of at most 20 IDs.
+constexpr std::size_t kUpstreamGroupSize = 20;
+constexpr std::size_t kUpstreamIdChars = 100;
+
+[[nodiscard]] std::optional<Route> nextVersionBatch(const std::ranges::input_range auto &ids)
+{
+    std::string list;
+    std::size_t count = 0;
+    for (const int id : ids) {
+        const auto digits = std::to_string(id);
+        if (count == kUpstreamGroupSize || list.size() + 1 + digits.size() > kUpstreamIdChars)
+            break;
+        if (!list.empty())
+            list += ',';
+        list += digits;
+        ++count;
+    }
+    return Route::parse(std::format("{}/info/{}", kPrefix, list));
+}
 
 std::optional<int> positive(std::string_view input)
 {
@@ -560,22 +582,25 @@ asio::awaitable<Reply> Gateway::request(std::string target)
         co_return failure(httpStatus::kBadRequest);
     if (route->kind() != Route::Kind::Versions)
         co_return co_await resolve(*route);
-    std::string pending;
-    const auto now = m_now();
     for (const int id : route->ids()) {
         if (m_followed.size() < kMaxFollowed)
             m_followed.insert(id);
-        const auto cached = m_cache.find(std::format("v{}", id));
-        if (cached != m_cache.end() && cached->second.expires > now)
-            continue;
-        if (!pending.empty())
-            pending += ',';
-        pending += std::to_string(id);
     }
-    if (!pending.empty()) {
-        const auto missing = Route::parse(std::string(kPrefix) + "/info/" + pending);
+    auto pending = route->ids();
+    while (!pending.empty()) {
+        // Another request may have populated later groups while we waited.
+        // Keep the original route intact for the final consistency check.
+        const auto now = m_now();
+        std::erase_if(pending, [this, now](int id) {
+            const auto cached = m_cache.find(std::format("v{}", id));
+            return cached != m_cache.end() && cached->second.expires > now;
+        });
+        if (pending.empty())
+            break;
+        const auto missing = nextVersionBatch(pending);
         if (!missing)
             co_return failure(httpStatus::kBadRequest);
+        pending.erase(pending.begin(), std::next(pending.begin(), std::ssize(missing->ids())));
         const auto reply = co_await resolve(*missing);
         if (reply.status != httpStatus::kOk)
             co_return reply;
@@ -766,16 +791,12 @@ asio::awaitable<void> Gateway::refreshVersions(std::map<int, CatalogVersion> kno
 {
     // Use value copies across suspension. Reconciliation may discard entire pages.
     std::vector<int> cards;
-    for (const auto batch : known | std::views::chunk(alloder::kIdsPerCheck)) {
-        std::string ids;
-        for (const auto &[id, version] : batch) {
-            if (!ids.empty())
-                ids += ',';
-            ids += std::to_string(id);
-        }
-        const auto route = Route::parse(std::format("{}/info/{}", kPrefix, ids));
+    auto remaining = std::ranges::subrange(known | std::views::keys);
+    while (!remaining.empty()) {
+        const auto route = nextVersionBatch(remaining);
         if (!route)
             co_return;
+        remaining.advance(std::ssize(route->ids()));
         // A previous response may have arrived less than a minute ago. Poll
         // on schedule and share in-flight requests, bypassing the client TTL.
         const auto reply = co_await resolve(*route);

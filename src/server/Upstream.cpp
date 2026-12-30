@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "server/Upstream.h"
-#include "core/AlloderProtocol.h"
+#include "server/UpstreamResponse.h"
 #include "core/HttpStatus.h"
 
 #include <boost/asio.hpp>
@@ -10,10 +10,12 @@
 #include <openssl/evp.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -31,10 +33,29 @@ constexpr auto kHost = "gateway.alloder.ru";
 constexpr auto kResolveTimeout = 5s;
 constexpr std::size_t kMaxCredential = 1024;
 constexpr auto kMetadataTimeout = 12s;
-constexpr auto kArchiveTimeout = 60s;
 constexpr mode_t kGroupOrOtherAccess = S_IRWXG | S_IRWXO;
 constexpr std::string_view kBasicPrefix = "Basic ";
 } // namespace
+
+void logUpstreamStatus(std::ostream &out, unsigned status, std::string_view path)
+{
+    if (status == httpStatus::kOk)
+        return;
+
+    constexpr std::string_view info = "/addons/info/";
+    out << "Alloder status=" << status;
+    if (path.starts_with(info)) {
+        const auto ids = path.substr(info.size());
+        out << " operation=versions ids=" << (std::ranges::count(ids, ',') + 1) << " chars=" << ids.size();
+    } else if (path.starts_with("/addons?")) {
+        out << " operation=catalog";
+    } else if (path.starts_with("/addons/")) {
+        out << " operation=card";
+    } else {
+        out << " operation=archive";
+    }
+    out << '\n';
+}
 
 std::optional<std::string> loadAuthorization(const char *directory)
 {
@@ -140,45 +161,31 @@ asio::awaitable<Reply> Upstream::fetch(std::string path, std::filesystem::path d
     req.set(http::field::accept, destination.empty() ? "application/json" : "*/*");
     req.keep_alive(false);
     co_await http::async_write(socket, req, asio::use_awaitable);
-    beast::flat_buffer buffer;
-    http::response_parser<http::string_body> parser;
-    parser.body_limit(destination.empty() ? alloder::kMetadataBytes : ArchiveCache::kMaxFile);
-    co_await http::async_read_header(socket, buffer, parser, asio::use_awaitable);
-    auto &res = parser.get();
+    auto reply = co_await readUpstreamResponse(
+        std::move(socket), std::move(path), std::move(destination), std::ref(std::cerr));
+    if (reply.status == httpStatus::kOk
+        && reply.body.contains(std::string_view(m_authorization).substr(kBasicPrefix.size())))
+        co_return failure(httpStatus::kBadGateway);
+    co_return reply;
+}
+
+Reply upstreamFailure(const http::response_header<> &res)
+{
     // Never follow redirects, forward upstream headers or relay upstream errors.
     if (res.result() == http::status::too_many_requests) {
         const auto it = res.find(http::field::retry_after);
         if (it == res.end())
-            co_return failure(httpStatus::kTooManyRequests);
+            return failure(httpStatus::kTooManyRequests);
         const auto text = it->value();
         unsigned seconds { };
         if (!text.empty()) {
             const auto *end = std::to_address(text.end());
             const auto [pos, error] = std::from_chars(text.data(), end, seconds);
             if (error != std::errc{} || pos != end)
-                co_return failure(httpStatus::kTooManyRequests);
+                return failure(httpStatus::kTooManyRequests);
         }
-        co_return failure(httpStatus::kTooManyRequests, seconds);
+        return failure(httpStatus::kTooManyRequests, seconds);
     }
-    if (res.result() != http::status::ok)
-        co_return failure(res.result() == http::status::not_found ? httpStatus::kNotFound : httpStatus::kBadGateway);
-    if (!destination.empty()) {
-        beast::get_lowest_layer(socket).expires_after(kArchiveTimeout);
-        http::response_parser<http::file_body> archive(std::move(parser));
-        beast::error_code error;
-        auto &body = archive.get().body();
-        body.open(destination.c_str(), beast::file_mode::write_new, error);
-        if (error)
-            co_return failure(httpStatus::kServiceUnavailable);
-        co_await http::async_read(socket, buffer, archive, asio::use_awaitable);
-        body.file().close(error);
-        if (error)
-            co_return failure(httpStatus::kServiceUnavailable);
-        co_return Reply{.status = httpStatus::kOk, .body = {}};
-    }
-    co_await http::async_read(socket, buffer, parser, asio::use_awaitable);
-    if (res.body().contains(m_authorization.substr(kBasicPrefix.size())))
-        co_return failure(httpStatus::kBadGateway);
-    co_return Reply { .status = httpStatus::kOk, .body = std::move(res.body()) };
+    return failure(res.result() == http::status::not_found ? httpStatus::kNotFound : httpStatus::kBadGateway);
 }
 } // namespace aam::server

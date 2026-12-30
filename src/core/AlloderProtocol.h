@@ -4,7 +4,7 @@
 #include <chrono>
 
 namespace aam::alloder {
-// Alloder accepts at most 50 IDs per check. AAM requests pages of 100 entries.
+// AAM clients can submit 50 IDs. The service splits them for the upstream API.
 inline constexpr int kIdsPerCheck = 50;
 inline constexpr int kPageSize = 100;
 // Cap catalog traversal at 20,000 entries, even if the server advertises more.

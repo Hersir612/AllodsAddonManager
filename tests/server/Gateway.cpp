@@ -5,7 +5,9 @@
 #include <boost/asio.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <format>
 #include <future>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -34,6 +36,7 @@ struct Fixture {
     Clock::time_point now;
     asio::io_context loop;
     std::vector<std::string> calls;
+    std::map<std::string, Reply> replies;
     Reply source { .status = 200, .body = kFirstCard };
     // Delay a chosen request while other fetches finish, without wall-clock sleeps.
     std::string held;
@@ -42,7 +45,8 @@ struct Fixture {
     asio::awaitable<Reply> fetch(std::string path)
     {
         calls.push_back(path);
-        auto response = source;
+        const auto it = replies.find(path);
+        auto response = it == replies.end() ? source : it->second;
         if (held == path)
             co_await gate.async_wait(asio::as_tuple(asio::use_awaitable));
         co_return response;
@@ -98,15 +102,131 @@ TEST_CASE("Health and invalid requests never reach Alloder")
              "/upload/addons/1/test.pak",
          })
         REQUIRE(f.get(path).status == 400);
-    std::string ids = kInfo;
-    constexpr int kBatchSize = 50;
-    for (int id = 2; id <= kBatchSize; ++id)
-        ids += "," + std::to_string(id);
-    REQUIRE(f.get(ids + ",51").status == 400);
     REQUIRE(f.calls.empty());
-    f.source.body = kFirstVersion;
-    REQUIRE(f.get(ids).status == 200);
-    REQUIRE(f.calls.size() == 1);
+}
+
+TEST_CASE("A 50-ID client check combines three upstream replies and caches each ID", "[info]")
+{
+    Fixture f;
+    const std::string first = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20";
+    const std::string second = "21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40";
+    const std::string third = "41,42,43,44,45,46,47,48,49,50";
+    const std::string prefix = "/addons/info/";
+    const auto target = "/v1/alloder" + prefix + first + "," + second + "," + third;
+    REQUIRE(f.get(target + ",51").status == 400);
+    REQUIRE(f.calls.empty());
+
+    f.source = failure(aam::httpStatus::kBadGateway);
+    f.replies.emplace(prefix + first, Reply{ .status = aam::httpStatus::kOk, .body = kFirstVersion });
+    f.replies.emplace(prefix + second, Reply{ .status = aam::httpStatus::kOk, .body = R"([{"id":21,"lastVersion":"2"}])" });
+    f.replies.emplace(prefix + third, Reply{ .status = aam::httpStatus::kOk, .body = R"([{"id":50,"lastVersion":"3"}])" });
+    SECTION("Omissions are cached and duplicates are removed")
+    {
+        const auto reply = f.get(target);
+        REQUIRE(reply.status == 200);
+        REQUIRE(f.calls == std::vector<std::string>{prefix + first, prefix + second, prefix + third});
+        REQUIRE(json::parse(reply.body) == json::parse(
+            R"([{"id":1,"lastVersion":"1"},{"id":21,"lastVersion":"2"},{"id":50,"lastVersion":"3"}])"));
+        REQUIRE(f.get("/v1/alloder/addons/info/50,2,21,1,1").body == reply.body);
+        REQUIRE(f.calls.size() == 3);
+    }
+    SECTION("A failed group cannot turn missing results into a successful partial response")
+    {
+        f.replies.at(prefix + second) = failure(aam::httpStatus::kBadGateway);
+        REQUIRE(f.get(target).status == 502);
+        REQUIRE(f.get(kInfo).body == kFirstVersion);
+        REQUIRE(f.calls == std::vector<std::string>{prefix + first, prefix + second});
+        f.replies.at(prefix + second) = Reply{ .status = aam::httpStatus::kOk, .body = "[]" };
+        REQUIRE(f.get(target).status == 200);
+        REQUIRE(f.calls == std::vector<std::string>{prefix + first, prefix + second, prefix + second, prefix + third});
+    }
+    SECTION("Throttling prevents further groups even on a retry")
+    {
+        f.replies.at(prefix + second) = failure(aam::httpStatus::kTooManyRequests);
+        REQUIRE(f.get(target).status == 429);
+        REQUIRE(f.get(target).status == 429);
+        REQUIRE(f.calls == std::vector<std::string>{prefix + first, prefix + second});
+    }
+}
+
+TEST_CASE("Client checks recheck the cache before sending later version groups", "[info][overlap]")
+{
+    Fixture f;
+    const std::string first = "/addons/info/1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20";
+    const std::string next = "/addons/info/21";
+    const auto target = "/v1/alloder" + first + ",21";
+    f.source = failure(aam::httpStatus::kBadGateway);
+    f.replies.emplace(first, Reply{ .status = aam::httpStatus::kOk, .body = kFirstVersion });
+    f.replies.emplace(next, Reply{ .status = aam::httpStatus::kOk, .body = R"([{"id":21,"lastVersion":"2"}])" });
+    f.held = first;
+
+    SECTION("Two useful calls fill the quota and the last group needs no third call")
+    {
+        constexpr int kQuota = 270;
+        for (int i = 0; i < kQuota - 2; ++i)
+            REQUIRE(f.get(kCard).status == 502);
+        f.calls.clear();
+        auto all = f.start(target);
+        f.loop.poll();
+        REQUIRE(f.calls == std::vector<std::string>{first});
+        REQUIRE(f.get("/v1/alloder" + next).status == 200);
+        f.release();
+        const auto reply = all.get();
+        REQUIRE(reply.status == 200);
+        REQUIRE(json::parse(reply.body) == json::parse(R"([{"id":1,"lastVersion":"1"},{"id":21,"lastVersion":"2"}])"));
+        REQUIRE(f.get(target).body == reply.body);
+        REQUIRE(f.get(kCard).status == 429);
+        REQUIRE(f.calls == std::vector<std::string>{first, next});
+    }
+    SECTION("Only missing IDs are fetched after a parallel hit and a cached omission")
+    {
+        const std::string last = "/addons/info/23";
+        f.replies.emplace(next + ",22", f.replies.at(next));
+        f.replies.emplace(last, Reply{ .status = aam::httpStatus::kOk, .body = R"([{"id":23,"lastVersion":"3"}])" });
+        auto all = f.start(target + ",22,23");
+        f.loop.poll();
+        REQUIRE(f.calls == std::vector<std::string>{first});
+        REQUIRE(f.get("/v1/alloder" + next + ",22").status == 200);
+        f.release();
+        const auto reply = all.get();
+        REQUIRE(f.calls == std::vector<std::string>{first, next + ",22", last});
+        REQUIRE(reply.status == 200);
+        REQUIRE(json::parse(reply.body) == json::parse(
+            R"([{"id":1,"lastVersion":"1"},{"id":21,"lastVersion":"2"},{"id":23,"lastVersion":"3"}])"));
+    }
+    SECTION("An entry that expires before resumption needs a fresh check")
+    {
+        auto all = f.start(target);
+        f.loop.poll();
+        REQUIRE(f.calls == std::vector<std::string>{first});
+        REQUIRE(f.get("/v1/alloder" + next).status == 200);
+        f.now += 60s;
+        f.replies.at(next).body = "[]";
+        f.release();
+        REQUIRE(all.get().body == kFirstVersion);
+        REQUIRE(f.calls == std::vector<std::string>{first, next, next});
+    }
+}
+
+TEST_CASE("The 100-character version limit includes commas and excludes the endpoint", "[info]")
+{
+    Fixture f;
+    f.source.body = "[]";
+    const std::string prefix = "/addons/info/";
+    const std::string tail = "1000000000,1000000001,1000000002,1000000003,1000000004,1000000005,1000000006,1000000007";
+    const auto full = "1," + tail + ",1000000008";
+    REQUIRE(full.size() == 100);
+    SECTION("An exact fit stays together")
+    {
+        REQUIRE(f.get(std::format("/v1/alloder{}{},1000000009", prefix, full)).status == 200);
+        REQUIRE(f.calls == std::vector<std::string>{prefix + full, prefix + "1000000009"});
+    }
+    SECTION("One extra digit moves the final ID to the next request")
+    {
+        const auto first = std::format("{}11,{}", prefix, tail);
+        REQUIRE(f.get(std::format("/v1/alloder{},1000000008", first)).status == 200);
+        REQUIRE(f.calls == std::vector<std::string>{first, prefix + "1000000008"});
+    }
 }
 
 TEST_CASE("The last allowed catalog page shares one canonical upstream request in either query order")

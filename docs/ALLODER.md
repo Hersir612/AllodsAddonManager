@@ -34,9 +34,15 @@ The service exposes a small read-only interface.
 
 ### Refresh and invalidation
 
-A single event loop owns the cache, rate limiter and active requests. Identical concurrent queries share a result. The service polls versions every minute in batches of at most 50 IDs. It checks all groups before requesting changed cards. It also checks catalog pages every five minutes and refreshes a card when it reaches one hour. If the catalog lacks file data, the service looks up missing identities for requested IDs. A poll never downloads packages. The client can retrieve an updated file even if the author reused the version label.
+A single event loop owns the cache, rate limiter and active requests. Identical concurrent queries share a result. The service polls versions every minute.
+
+Both polling and client cache misses use at most 20 IDs per Alloder request. The comma-separated list after `/addons/info/` is limited to 100 characters including commas. Each group sent to Alloder consumes one upstream call. Before sending the next group for a client, the service skips IDs that another request has already refreshed. Scheduled polls still check every group. The service combines the results for clients that submit up to 50 IDs. If a group fails, the client gets an error and successful groups remain cached. A background poll can continue with later groups after a failure. HTTP 429 stops further calls until the retry deadline.
+
+The service checks all groups before requesting changed cards. It also checks catalog pages every five minutes and refreshes a card when it reaches one hour. If the catalog lacks file data, the service looks up missing identities for requested IDs. A poll never downloads packages. The client can retrieve an updated file even if the author reused the version label.
 
 Missing IDs and card responses with HTTP 404 invalidate conflicting observations. A partial catalog page cannot establish an omission. The service rejects a late response that conflicts with newer data. A file request is bound to the reviewed revision. Once the URL changes, the old package is ineligible even if its bytes are still on disk.
+
+The service accepts up to eight informational responses within the original request deadline and rejects protocol switches. Only the final response determines the result and retry delay. The service discards error bodies and processes their headers even when `Content-Length` exceeds the limit for a successful response.
 
 ### Archive cache
 
@@ -47,6 +53,8 @@ The defaults are 64 MiB per archive, 256 MiB expanded, 16,384 entries and a 512 
 The service allows 270 upstream calls per rolling minute including downloads, leaving headroom below the stated 300 per IP. A cache hit needs no upstream archive request. HTTP 429 carries a retry delay. A conflicting metadata response or capacity limit can return HTTP 503. A failed upstream transfer can return HTTP 502. The client receives no upstream error body or authentication header.
 
 ## Operation
+
+Inspect the service journal with `journalctl -u aam-server`. For every upstream HTTP response other than 200 the service records the original status and operation before translating errors for the client. A version check also records the ID count and list length. For example, `Alloder status=414 operation=versions ids=50 chars=140` indicates an oversized list. Logs omit addresses, IDs, filenames, headers and response bodies.
 
 Deploy the service binary together with the matching systemd unit and Nginx template before distributing the new client. The unit creates a private cache directory and passes its path to the process as the second argument. For testing, use `aam-server <credential-directory> <cache-directory>` with two distinct, private directories. Run one instance per cache directory. Run the unit as the unprivileged user `aam`. Restrict TCP 8080 to the reverse proxy before starting the process. Render the Nginx template with the public domain and private backend address outside the source tree. Configure the certificate and renewal, test Nginx configuration, then reload it. Verify both health and a version request over HTTPS.
 
